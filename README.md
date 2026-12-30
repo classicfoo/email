@@ -1,0 +1,23 @@
+# Mail
+
+Native Android Gmail client for personal use. Android 10+. No ads, tracking, external mail relay, or server-side storage. All Gmail requests use the official Gmail API directly from the phone. The app requests only gmail.modify (not permanent-delete access). Google Play Services manages consent; access tokens are held in memory. No passwords, mail content or user tokens are included in this repository. App backup is disabled.
+
+## Version 0.1.0
+
+- Inbox, Starred, Sent, All mail, Trash; Gmail search and paginated conversation list.
+- Thread reading, marking read/unread, star, archive, recoverable trash/restore.
+- Compose and reply with To/Cc/Bcc, UTF-8 MIME, explicit Send.
+- Plain-text reading with HTML-to-text fallback, no remote content loading. Attachment save via Android system document picker.
+- In-memory inbox cache on returning from a conversation, refresh on request.
+- Not yet supported: push notification/background sync, durable offline cache/drafts, rich-text compose or outgoing attachments. No permanent deletion.
+- Google Play Services and the owner's Android OAuth registration are required. First release needs real-device authorization and functionality testing; don't use as the only mail client until verified.
+
+## Google Cloud setup (owner only)
+
+1. Create or select a personal Google Cloud project and enable Gmail API.
+2. Configure Google Auth Platform branding and external audience. Keep testing restricted to the owner's Google account; add it as a test user. Set data access to `https://www.googleapis.com/auth/gmail.modify`. Google's testing/unverified app restrictions apply; the app is for personal use only.
+3. Create an **Android** OAuth client for package `com.classicfoo.email` and the SHA-1 of the release signing certificate reported by the CI build. No web OAuth secret or manual token entry is needed.
+4. Install the signed APK via Obtainium, tap Connect Gmail, select the test account and permit Gmail access. Never share the Google password or tokens.
+5. Test with a disposable message, including reply, archive, star and recoverable trash/restore. If authorization is denied, check package, signing SHA-1, API enablement and test user.
+
+GitHub Actions compiles and signs release APKs; no Android SDK required on the VPS.
