@@ -50,20 +50,12 @@ public final class MainActivity extends Activity {
     GradientDrawable iconCircle(int color){GradientDrawable d=new GradientDrawable();d.setShape(GradientDrawable.OVAL);d.setColor(color);return d;}
     ImageButton icon(int res,String desc,Runnable run){
         ImageButton b=new ImageButton(this);b.setImageResource(res);b.setScaleType(ImageView.ScaleType.CENTER);
-        b.setImageTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_activated},new int[]{-android.R.attr.state_enabled},new int[]{}},new int[]{FG,0xff999999,FG}));
-        StateListDrawable resting=new StateListDrawable();resting.addState(new int[]{android.R.attr.state_activated},iconCircle(0xffdedede));resting.addState(new int[]{android.R.attr.state_focused},iconCircle(0xffeeeeee));resting.addState(new int[]{},iconCircle(Color.TRANSPARENT));
+        b.setImageTintList(ColorStateList.valueOf(FG));
+        StateListDrawable resting=new StateListDrawable();resting.addState(new int[]{android.R.attr.state_focused},iconCircle(0xffeeeeee));resting.addState(new int[]{},iconCircle(Color.TRANSPARENT));
+        // Native ripple finishes on finger release independently of network work.
+        // Avoid a scale animator or activated state that can linger on a busy UI.
         b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33000000),resting,iconCircle(Color.WHITE)));
-        b.setContentDescription(desc);b.setTooltipText(desc);b.setOnClickListener(v->run.run());
-        b.setOnTouchListener((v,event)->{
-            if(!ValueAnimator.areAnimatorsEnabled())return false;
-            if(event.getActionMasked()==MotionEvent.ACTION_DOWN&&v.isEnabled()){
-                // A direct press response is visible even if the network call takes seconds.
-                v.animate().cancel();v.setScaleX(0.91f);v.setScaleY(0.91f);
-            }else if(event.getActionMasked()==MotionEvent.ACTION_UP||event.getActionMasked()==MotionEvent.ACTION_CANCEL){
-                v.animate().cancel();v.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
-            }
-            return false;
-        });return b;
+        b.setContentDescription(desc);b.setTooltipText(desc);b.setOnClickListener(v->run.run());return b;
     }
     void addIcon(LinearLayout p,int res,String desc,Runnable r){p.addView(icon(res,desc,r),new LinearLayout.LayoutParams(dp(48),dp(48)));}
     void weighted(LinearLayout p,View v){p.addView(v,new LinearLayout.LayoutParams(0,-2,1));}
@@ -237,28 +229,16 @@ public final class MainActivity extends Activity {
         }
         status=text(message,14,MUTED,false);pad(status,16,12);root.addView(status);readerProgress=thinProgress();root.addView(readerProgress,new LinearLayout.LayoutParams(-1,dp(3)));
     }
-    void enableReaderActions(boolean enabled){
-        if(threadMore!=null)threadMore.setEnabled(enabled);
-        if(threadTools!=null)for(int i=0;i<threadTools.getChildCount();i++)threadTools.getChildAt(i).setEnabled(enabled);
-    }
     void beginMutationFeedback(String add,String remove,boolean trash,boolean restore){
-        View pressed=threadMore;
-        if(threadTools!=null){int index=trash?2:remove.equals("INBOX")?1:-1;if(index>=0&&index<threadTools.getChildCount())pressed=threadTools.getChildAt(index);}
-        if(pressed!=null)pressed.setActivated(true);
-        enableReaderActions(false);
+        // The loading flag in the action handlers prevents duplicate operations;
+        // the icon's visual state is left alone so its native ripple can finish.
         banner(trash?(restore?"Restoring…":"Moving to Trash…"):remove.equals("INBOX")?"Archiving…":add.equals("STARRED")?"Starring…":remove.equals("STARRED")?"Removing star…":add.equals("UNREAD")?"Marking unread…":"Updating Gmail…");
         if(readerProgress!=null)readerProgress.setVisibility(View.VISIBLE);
     }
-    void endMutationFeedback(){
-        if(threadMore!=null)threadMore.setActivated(false);
-        if(threadTools!=null)for(int i=0;i<threadTools.getChildCount();i++)threadTools.getChildAt(i).setActivated(false);
-        if(readerProgress!=null)readerProgress.setVisibility(View.GONE);enableReaderActions(true);
-    }
+    void endMutationFeedback(){if(readerProgress!=null)readerProgress.setVisibility(View.GONE);}
     void showOutgoing(){
-        // Do not begin the animation while the next conversation is still loading.
-        // Keep the entire old reader stationary and opaque, and show progress over it.
-        enableReaderActions(false);banner("Loading next conversation…");
-        if(readerProgress!=null)readerProgress.setVisibility(View.VISIBLE);
+        // Preserve the toolbar and previous reader unchanged while the next loads.
+        banner("Loading next conversation…");if(readerProgress!=null)readerProgress.setVisibility(View.VISIBLE);
     }
     void presentThread(GmailApi c,JSONObject t,List<String> bodies,MailDocument doc,int gen,boolean advancing){
         if(destroyed||gen!=epoch||api!=c)return;selected=t;showThread(t,bodies,doc,advancing);
@@ -276,9 +256,14 @@ public final class MainActivity extends Activity {
         renderRows();
     }
     void bindReaderActions(JSONObject t){
-        threadTools.removeAllViews();addIcon(threadTools,R.drawable.ic_reply,"Reply",()->compose(t));addIcon(threadTools,R.drawable.ic_archive,"Archive",()->mutate(t,"","INBOX",false,false));
-        addIcon(threadTools,label.equals("TRASH")?R.drawable.ic_restore:R.drawable.ic_trash,label.equals("TRASH")?"Restore":"Trash",()->mutate(t,"","",true,label.equals("TRASH")));
-        threadMore.setActivated(false);threadMore.setOnClickListener(v->threadActions(t));enableReaderActions(false);
+        // The same views survive auto-advance. Only the action targets change.
+        // Replacing the toolbar while a ripple is playing makes the effect stutter.
+        boolean trashFolder=label.equals("TRASH");
+        if(threadTools.getChildCount()!=3){
+            threadTools.removeAllViews();addIcon(threadTools,R.drawable.ic_reply,"Reply",()->{});addIcon(threadTools,R.drawable.ic_archive,"Archive",()->{});addIcon(threadTools,trashFolder?R.drawable.ic_restore:R.drawable.ic_trash,trashFolder?"Restore":"Trash",()->{});
+        }
+        threadTools.getChildAt(0).setOnClickListener(v->compose(t));threadTools.getChildAt(1).setOnClickListener(v->mutate(t,"","INBOX",false,false));threadTools.getChildAt(2).setOnClickListener(v->mutate(t,"","",true,trashFolder));
+        threadMore.setOnClickListener(v->threadActions(t));
     }
     void showThread(JSONObject t,List<String> decoded,MailDocument document,boolean advancing){
         final int gen=epoch;loading=true;
@@ -309,7 +294,7 @@ public final class MainActivity extends Activity {
         // A single compositor-only fade begins only when the new WebView can draw.
         boolean fade=retiredBody!=null&&ValueAnimator.areAnimatorsEnabled();
         incoming.setAlpha(fade?0f:1f);incoming.setVisibility(View.VISIBLE);
-        Runnable finished=()->{if(destroyed||gen!=epoch||threadBody!=incoming)return;disposeRetired();incoming.setAlpha(1f);if(incoming instanceof WebView)((WebView)incoming).getSettings().setOffscreenPreRaster(false);loading=false;enableReaderActions(true);};
+        Runnable finished=()->{if(destroyed||gen!=epoch||threadBody!=incoming)return;disposeRetired();incoming.setAlpha(1f);if(incoming instanceof WebView)((WebView)incoming).getSettings().setOffscreenPreRaster(false);loading=false;};
         if(fade)incoming.animate().alpha(1f).setDuration(180).setInterpolator(new android.view.animation.DecelerateInterpolator()).withEndAction(finished).start();else finished.run();
     }
     void fallbackReader(JSONObject t,List<String> decoded,int gen){
