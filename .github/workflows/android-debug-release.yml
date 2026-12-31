@@ -66,13 +66,14 @@ jobs:
       - name: Verify email MIME encoding and recipient validation
         run: |
           mkdir -p "$RUNNER_TEMP/mail-tests"
-          javac -d "$RUNNER_TEMP/mail-tests" app/src/main/java/com/classicfoo/email/MailMime.java tests/MailMimeTest.java app/src/main/java/com/classicfoo/email/HistoryCache.java tests/HistoryCacheTest.java app/src/main/java/com/classicfoo/email/TokenRecovery.java tests/TokenRecoveryTest.java app/src/main/java/com/classicfoo/email/ConversationOrder.java tests/ConversationOrderTest.java app/src/main/java/com/classicfoo/email/ImageDownload.java tests/ImageDownloadTest.java app/src/main/java/com/classicfoo/email/FastRemovalQueue.java tests/FastRemovalQueueTest.java
+          javac -d "$RUNNER_TEMP/mail-tests" app/src/main/java/com/classicfoo/email/MailMime.java tests/MailMimeTest.java app/src/main/java/com/classicfoo/email/HistoryCache.java tests/HistoryCacheTest.java app/src/main/java/com/classicfoo/email/TokenRecovery.java tests/TokenRecoveryTest.java app/src/main/java/com/classicfoo/email/ConversationOrder.java tests/ConversationOrderTest.java app/src/main/java/com/classicfoo/email/ImageDownload.java tests/ImageDownloadTest.java app/src/main/java/com/classicfoo/email/FastRemovalQueue.java tests/FastRemovalQueueTest.java app/src/main/java/com/classicfoo/email/InboxPresentation.java tests/InboxPresentationTest.java
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.MailMimeTest
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.HistoryCacheTest
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.TokenRecoveryTest
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.ConversationOrderTest
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.ImageDownloadTest
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.FastRemovalQueueTest
+          java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.InboxPresentationTest
           curl -fsSL --retry 3 https://maven-central.storage-download.googleapis.com/maven2/org/jsoup/jsoup/1.24.1/jsoup-1.24.1.jar -o "$RUNNER_TEMP/jsoup.jar"
           echo "fabbb4aaf7fb5340aed0613826ecd110427999d765d8e0367cedde2950d7097c  $RUNNER_TEMP/jsoup.jar" | sha256sum -c -
           javac -cp "$RUNNER_TEMP/jsoup.jar" -d "$RUNNER_TEMP/mail-tests" app/src/main/java/com/classicfoo/email/HtmlMail.java tests/HtmlMailTest.java tests/MobileMailFixture.java
