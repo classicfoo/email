@@ -346,7 +346,7 @@ public final class MainActivity extends Activity {
             List<JSONObject> attachments=new ArrayList<>();GmailApi.attachments(m.optJSONObject("payload"),attachments);for(JSONObject a:attachments){String name=a.optString("filename","Attachment");section.addView(button("Save "+name,()->saveAttachment(m.optString("id"),a)));}content.addView(section);line(content);}
         return s;
     }
-    void threadActions(JSONObject t){if(loading||!opened.equals(t.optString("id")))return;boolean starred=GmailApi.label(t,"STARRED");String[] a={starred?"Remove star":"Star","Mark unread","Archive",label.equals("TRASH")?"Restore":"Move to Trash"};new AlertDialog.Builder(this).setItems(a,(d,i)->{if(i==0)mutate(t,starred?"":"STARRED",starred?"STARRED":"",false,false);if(i==1)mutate(t,"UNREAD","",false,false);if(i==2)mutate(t,"","INBOX",false,false);if(i==3)mutate(t,"","",true,label.equals("TRASH"));}).show();}
+    void threadActions(JSONObject t){if(loading||!opened.equals(t.optString("id")))return;boolean starred=GmailApi.label(t,"STARRED");String[] a={starred?"Remove star":"Star","Mark unread","Archive",label.equals("TRASH")?"Restore":"Move to Trash","Reload images"};new AlertDialog.Builder(this).setItems(a,(d,i)->{if(i==0)mutate(t,starred?"":"STARRED",starred?"STARRED":"",false,false);if(i==1)mutate(t,"UNREAD","",false,false);if(i==2)mutate(t,"","INBOX",false,false);if(i==3)mutate(t,"","",true,label.equals("TRASH"));if(i==4)open(t.optString("id"));}).show();}
     static List<String> threadIds(List<JSONObject> threads){
         List<String> ids=new ArrayList<>();for(JSONObject item:threads)ids.add(item.optString("id"));return ids;
     }

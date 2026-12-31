@@ -5,6 +5,7 @@ import java.io.*;
 import java.net.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.*;
 import android.graphics.BitmapFactory;
 import android.webkit.WebResourceResponse;
 import android.util.Base64;
@@ -14,6 +15,8 @@ final class MailDocument {
     private static final int MAX_IMAGE=6_000_000,MAX_TOTAL=32_000_000,MAX_IMAGES=80;
     final String html;final Map<String,ImageRef> images;final Map<String,AttachmentRef> attachments;
     final AtomicInteger downloaded=new AtomicInteger();volatile boolean closed;
+    final ConcurrentHashMap<String,FutureTask<ImageBytes>> imageCache=new ConcurrentHashMap<>();
+    static final class ImageBytes{final String mime;final byte[] data;ImageBytes(String m,byte[] d){mime=m;data=d;}}
     static class AttachmentRef {final String msg;final JSONObject part;AttachmentRef(String m,JSONObject p){msg=m;part=p;}}
     static final class ImageRef {final String source;final String message;final JSONObject mime;ImageRef(String s,String m,JSONObject p){source=s;message=m;mime=p;}}
     MailDocument(String html,Map<String,ImageRef> images,Map<String,AttachmentRef> attachments){this.html=html;this.images=Collections.unmodifiableMap(images);this.attachments=Collections.unmodifiableMap(attachments);}
@@ -50,16 +53,29 @@ final class MailDocument {
     }
     static WebResourceResponse blocked(){return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));}
     WebResourceResponse resource(String url,GmailApi api){
-        ImageRef ref=images.get(url);if(ref==null||closed||downloaded.get()>=MAX_TOTAL)return blocked();
-        try{byte[] data;
-            if(ref.mime!=null){JSONObject body=ref.mime.optJSONObject("body");if(body==null||body.optLong("size",MAX_IMAGE+1)>MAX_IMAGE)return blocked();data=api.attachment(ref.message,ref.mime);}
-            else if(ref.source.toLowerCase(Locale.ROOT).startsWith("data:image/")){int comma=ref.source.indexOf(',');if(comma<0||!ref.source.substring(0,comma).toLowerCase(Locale.ROOT).endsWith(";base64")||ref.source.length()-comma>MAX_IMAGE*2)return blocked();data=Base64.decode(ref.source.substring(comma+1),Base64.DEFAULT);}
-            else data=remote(ref.source);
-            if(closed||data.length==0||data.length>MAX_IMAGE||downloaded.addAndGet(data.length)>MAX_TOTAL)return blocked();
-            BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;BitmapFactory.decodeByteArray(data,0,data.length,o);
-            if(o.outMimeType==null||!o.outMimeType.startsWith("image/")||o.outWidth<=0||o.outHeight<=0||(long)o.outWidth*o.outHeight>20_000_000)return blocked();
-            return new WebResourceResponse(o.outMimeType,null,new ByteArrayInputStream(data));
-        }catch(Exception ignored){return blocked();}
+        ImageRef ref=images.get(url);if(ref==null||closed)return blocked();
+        // Both desktop and mobile markup can reference the same logo. Share the
+        // download/decode result and give each WebView request its own stream.
+        FutureTask<ImageBytes> created=new FutureTask<>(()->loadImage(ref,api));
+        FutureTask<ImageBytes> work=imageCache.putIfAbsent(url,created);if(work==null){work=created;created.run();}
+        try{ImageBytes result=work.get();if(closed||result==null)return blocked();return new WebResourceResponse(result.mime,null,new ByteArrayInputStream(result.data));}
+        catch(InterruptedException e){Thread.currentThread().interrupt();return blocked();}catch(Exception ignored){return blocked();}
+    }
+    ImageBytes loadImage(ImageRef ref,GmailApi api)throws Exception{
+        if(closed||downloaded.get()>=MAX_TOTAL)return null;byte[] data;
+        if(ref.mime!=null){JSONObject body=ref.mime.optJSONObject("body");if(body==null||body.optLong("size",MAX_IMAGE+1)>MAX_IMAGE)return null;data=api.attachment(ref.message,ref.mime);}
+        else if(ref.source.toLowerCase(Locale.ROOT).startsWith("data:image/")){int comma=ref.source.indexOf(',');if(comma<0||!ref.source.substring(0,comma).toLowerCase(Locale.ROOT).endsWith(";base64")||ref.source.length()-comma>MAX_IMAGE*2)return null;data=Base64.decode(ref.source.substring(comma+1),Base64.DEFAULT);}
+        else data=ImageDownload.fetch(()->remote(ref.source),()->closed);
+        if(closed||data.length==0||data.length>MAX_IMAGE||downloaded.addAndGet(data.length)>MAX_TOTAL)return null;
+        BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;BitmapFactory.decodeByteArray(data,0,data.length,o);
+        String mime=o.outMimeType;
+        if(mime==null||!mime.startsWith("image/")||o.outWidth<=0||o.outHeight<=0||(long)o.outWidth*o.outHeight>20_000_000){
+            // Some platform decoders do not report bounds for indexed-colour PNGs.
+            // A validated PNG header and hard dimension/byte limits still let the
+            // isolated browser decoder try the original bytes.
+            if(!ImageDownload.validPngDimensions(data))return null;mime="image/png";
+        }
+        return new ImageBytes(mime,data);
     }
     static boolean publicHost(String host)throws Exception{
         if(host==null||host.isEmpty()||host.equalsIgnoreCase("localhost")||host.endsWith(".local")||host.endsWith(".localhost"))return false;
@@ -74,6 +90,7 @@ final class MailDocument {
             if(closed||!url.getProtocol().equalsIgnoreCase("https")||url.getUserInfo()!=null||!publicHost(url.getHost()))throw new IOException("Blocked image location");
             javax.net.ssl.HttpsURLConnection c=(javax.net.ssl.HttpsURLConnection)url.openConnection();c.setInstanceFollowRedirects(false);c.setConnectTimeout(7000);c.setReadTimeout(10000);c.setUseCaches(false);c.setRequestProperty("Cookie","");c.setRequestProperty("Accept","image/*");c.setRequestProperty("User-Agent","Mail Image Loader");
             try{int status=c.getResponseCode();if(status>=300&&status<400){String next=c.getHeaderField("Location");if(next==null)throw new IOException();url=new URL(url,next);continue;}
+                if(status==408||status>=500&&status<=599)throw new ImageDownload.Temporary("Image server temporarily unavailable");
                 if(status!=200||c.getContentLengthLong()>MAX_IMAGE)throw new IOException();try(InputStream in=c.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
                     byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1){if(closed||out.size()+n>MAX_IMAGE)throw new IOException();out.write(buffer,0,n);}return out.toByteArray();}
             }finally{c.disconnect();}

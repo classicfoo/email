@@ -2,7 +2,7 @@
 
 Native Android Gmail client for personal use. Android 10+. No ads, tracking, external mail relay, or server-side storage. All Gmail requests use the official Gmail API directly from the phone. The app requests only gmail.modify (not permanent-delete access). Google Play Services manages consent; access tokens are held in memory. No passwords, mail content or user tokens are included in this repository. App backup is disabled.
 
-## Version 0.1.10
+## Version 0.1.11
 
 - Inbox, Starred, Sent, All mail, Trash; Gmail search and paginated conversation list.
 - Thread reading, marking read/unread, star, archive, recoverable trash/restore.
@@ -10,6 +10,7 @@ Native Android Gmail client for personal use. Android 10+. No ads, tracking, ext
 - A stable conversation reader keeps the outgoing email in place until the next WebView is ready to draw, then crossfades once over 180 ms. The top bar does not move and there is no blank intermediate reader; disabled when system animations are off. Cached sender, subject and snippet appear during loading, with a slim progress indicator; network requests never wait for animations.
 - Reply, Archive and Trash/Restore are monochrome, accessible top-bar icons immediately before the three-dot menu.
 - All icon taps use native ripple feedback that ends independently of network latency. The same toolbar views remain in place during auto-advance; action-specific progress is separate and repeated operations are guarded while loading.
+- Remote images retry once on transient failures, share repeated downloads within the opened conversation, and can be reloaded from the menu.
 - Fixed-width newsletters and invoices scale the original layout to the reading pane; flexible emails reflow at normal text size. Automatic table-column sizing preserves product prices. Browser regression checks booking, retail invoice and flexible fixtures at 320, 360 and 412 CSS-pixel widths.
 - Compose and reply with To/Cc/Bcc, UTF-8 MIME, explicit Send.
 - Formatted HTML mail with responsive tables, styled text and links, automatic embedded and HTTPS remote images (size limits and raster formats; HTTP upgraded to HTTPS), and plain-text fallback. HTML is sanitized and rendered in a script-free, isolated WebView; external images use a separate HTTPS loader without Gmail credentials, and links open only on user taps. Remote image loading can notify senders that an email was opened. Attachment save via Android system document picker.
