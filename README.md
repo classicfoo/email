@@ -2,11 +2,11 @@
 
 Native Android Gmail client for personal use. Android 10+. No ads, tracking, external mail relay, or server-side storage. All Gmail requests use the official Gmail API directly from the phone. The app requests only gmail.modify (not permanent-delete access). Google Play Services manages consent; access tokens are held in memory. No passwords, mail content or user tokens are included in this repository. App backup is disabled.
 
-## Version 0.1.11
+## Version 0.1.12
 
 - Inbox, Starred, Sent, All mail, Trash; Gmail search and paginated conversation list.
 - Thread reading, marking read/unread, star, archive, recoverable trash/restore.
-- Archive and Trash advance to the next conversation in list order after Gmail confirms the action; fetch another page at the boundary, return to the list when exhausted, and keep the current conversation open if the action fails.
+- Inbox Archive and recoverable Trash advance immediately to the next known message preview and queue the exact tapped conversation in the background. Failed actions restore the row and notify the user. The next message body is prefetched without loading external images; unknown page boundaries still fetch normally. Other folders retain confirmed navigation.
 - A stable conversation reader keeps the outgoing email in place until the next WebView is ready to draw, then crossfades once over 180 ms. The top bar does not move and there is no blank intermediate reader; disabled when system animations are off. Cached sender, subject and snippet appear during loading, with a slim progress indicator; network requests never wait for animations.
 - Reply, Archive and Trash/Restore are monochrome, accessible top-bar icons immediately before the three-dot menu.
 - All icon taps use native ripple feedback that ends independently of network latency. The same toolbar views remain in place during auto-advance; action-specific progress is separate and repeated operations are guarded while loading.

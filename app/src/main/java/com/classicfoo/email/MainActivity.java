@@ -30,9 +30,11 @@ public final class MainActivity extends Activity {
     static final int BG=0xfffafafa,FG=0xff202020,MUTED=0xff777777,LINE=0xffe1e1e1;
     static final String SCOPE="https://www.googleapis.com/auth/gmail.modify";
     static final int AUTH=19,SAVE=20;
-    final ExecutorService io=Executors.newSingleThreadExecutor();
+    final ExecutorService io=Executors.newSingleThreadExecutor(),archiveIo=Executors.newSingleThreadExecutor(),prefetchIo=Executors.newSingleThreadExecutor();
     final ExecutorService listIo=Executors.newSingleThreadExecutor(),reader=Executors.newFixedThreadPool(2);
-    Future<?> listTask,openTask;
+    Future<?> listTask,openTask; Future<JSONObject> ahead; String aheadId=""; GmailApi aheadApi;
+    final FastRemovalQueue<Removal> fastRemovals=new FastRemovalQueue<>(); final Set<WebView> deferredWebs=Collections.newSetFromMap(new IdentityHashMap<>()); boolean reconcileRemovals,mutationBusy,previewVisible; String shownId="";
+    static final class Removal{final JSONObject row;final String previous,next;final int index;final boolean trash;Removal(JSONObject r,String p,String n,int i,boolean t){row=r;previous=p;next=n;index=i;trash=t;}}
     final List<JSONObject> rows=new ArrayList<>();
     final Handler handler=new Handler(Looper.getMainLooper());
     LinearLayout root,head,threadTools; TextView status,empty; ListView inboxList; RowsAdapter adapter; EditText search;
@@ -59,7 +61,7 @@ public final class MainActivity extends Activity {
     }
     void addIcon(LinearLayout p,int res,String desc,Runnable r){p.addView(icon(res,desc,r),new LinearLayout.LayoutParams(dp(48),dp(48)));}
     void weighted(LinearLayout p,View v){p.addView(v,new LinearLayout.LayoutParams(0,-2,1));}
-    void base(){disposeMailWeb();readerFrame=null;readerStatus=null;threadTools=null;threadMore=null;inboxProgress=null;readerProgress=null;root=col();root.setBackgroundColor(BG);if(Build.VERSION.SDK_INT>=35){root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets s=i.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(s.left,s.top,s.right,s.bottom);return i;});}setContentView(root);root.requestApplyInsets();}
+    void base(){disposeMailWeb();shownId="";previewVisible=false;readerFrame=null;readerStatus=null;threadTools=null;threadMore=null;inboxProgress=null;readerProgress=null;root=col();root.setBackgroundColor(BG);if(Build.VERSION.SDK_INT>=35){root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets s=i.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(s.left,s.top,s.right,s.bottom);return i;});}setContentView(root);root.requestApplyInsets();}
     void removeBody(View body,WebView web,MailDocument document){
         if(document!=null)document.closed=true;
         if(body!=null){body.animate().cancel();if(body.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)body.getParent()).removeView(body);}
@@ -67,6 +69,14 @@ public final class MainActivity extends Activity {
     }
     void disposeRetired(){View body=retiredBody;WebView web=retiredWeb;MailDocument doc=retiredDocument;retiredBody=null;retiredWeb=null;retiredDocument=null;removeBody(body,web,doc);}
     void disposeMailWeb(){renderPending=false;View body=threadBody;WebView web=mailWeb;MailDocument doc=activeDocument;threadBody=null;mailWeb=null;activeDocument=null;removeBody(body,web,doc);disposeRetired();}
+    void destroyDeferred(WebView web){if(deferredWebs.remove(web)){try{web.stopLoading();}catch(Exception ignored){}web.destroy();}}
+    void detachForPreview(View body,WebView web,MailDocument doc){
+        if(doc!=null)doc.closed=true;
+        if(body!=null){body.animate().cancel();if(body.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)body.getParent()).removeView(body);}
+        // Let the new native metadata preview draw before the expensive WebView teardown.
+        if(web!=null){deferredWebs.add(web);handler.postDelayed(()->destroyDeferred(web),32);}
+    }
+    void releaseForPreview(){renderPending=false;View body=threadBody,old=retiredBody;WebView web=mailWeb,oldWeb=retiredWeb;MailDocument doc=activeDocument,oldDoc=retiredDocument;threadBody=null;mailWeb=null;activeDocument=null;retiredBody=null;retiredWeb=null;retiredDocument=null;detachForPreview(body,web,doc);detachForPreview(old,oldWeb,oldDoc);}
     void animateIn(View view,int offset){
         if(view==null||!ValueAnimator.areAnimatorsEnabled())return;
         view.setAlpha(0.72f);view.setTranslationX(dp(offset));
@@ -106,7 +116,7 @@ public final class MainActivity extends Activity {
             if(!expected.isEmpty()&&!expected.equalsIgnoreCase(addr))throw new IOException("Account changed");
             client.session.setRenew(new GoogleTokenRenewal(this,addr,SCOPE));
             List<JSONObject> cached=snapshot.load(addr);client.seedMetadata(cached);
-            runOnUiThread(()->{if(destroyed)return;authenticating=false;api=client;email=addr;getPreferences(MODE_PRIVATE).edit().putString("account",addr).apply();
+            runOnUiThread(()->{if(destroyed)return;authenticating=false;fastRemovals.reset();reconcileRemovals=false;api=client;email=addr;getPreferences(MODE_PRIVATE).edit().putString("account",addr).apply();
                 rows.clear();next="";pageKnown=false;scrollIndex=scrollOffset=0;opened="";selected=null;
                 label="INBOX";query="";rows.addAll(cached);showInbox();load(false);
                 String resume=resumeThread;resumeThread="";if(!resume.isEmpty())open(resume);
@@ -121,7 +131,7 @@ public final class MainActivity extends Activity {
     }
     String folder(){switch(label){case "INBOX":return "Inbox";case "SENT":return "Sent";case "STARRED":return "Starred";case "TRASH":return "Trash";default:return "All mail";}}
     void showInbox(){
-        opened="";selected=null;base();
+        opened="";selected=null;mutationBusy=false;base();
         head=row();pad(head,8,2);addIcon(head,R.drawable.ic_more,"Folders and account",this::folders);
         LinearLayout labels=col();labels.addView(text(folder(),25,FG,true));labels.addView(text(email,12,MUTED,false));weighted(head,labels);
         addIcon(head,R.drawable.ic_compose,"Compose",()->compose(null));root.addView(head);
@@ -135,7 +145,7 @@ public final class MainActivity extends Activity {
         root.addView(container,new LinearLayout.LayoutParams(-1,0,1));adapter=new RowsAdapter();inboxList.setAdapter(adapter);
         inboxList.setOnItemClickListener((parent,view,position,id)->{if(position>=rows.size()){load(true);return;}rememberPosition();open(rows.get(position).optString("id"));});
         renderRows();ListView current=inboxList;current.post(()->{if(current==inboxList&&opened.isEmpty()&&!rows.isEmpty())current.setSelectionFromTop(Math.min(scrollIndex,rows.size()-1),scrollOffset);});
-        banner(listLoading?"Refreshing…":rows.size()+" loaded");
+        banner(listLoading?"Refreshing…":rows.size()+" loaded"+(fastRemovals.size()>0?" · Saving "+fastRemovals.size():""));
     }
     void resetList(){
         listEpoch++;if(listTask!=null)listTask.cancel(true);listLoading=false;pageKnown=false;rows.clear();next="";scrollIndex=scrollOffset=0;
@@ -145,11 +155,11 @@ public final class MainActivity extends Activity {
     void folders(){
         String[] names={"Inbox","Starred","Sent","All mail","Trash","Reconnect Gmail","Disconnect and clear local session"};
         String[] ids={"INBOX","STARRED","SENT","","TRASH"};
-        new AlertDialog.Builder(this).setTitle("Mail").setItems(names,(d,i)->{if(i<ids.length){if(label.equals(ids[i])&&query.isEmpty())return;label=ids[i];query="";resetList();showInbox();load(false);}else if(i==5){reconnect();}else{new AlertDialog.Builder(this).setMessage("Disconnect Mail? Your Gmail messages will remain in Google.").setPositiveButton("Disconnect",(x,y)->{epoch++;api=null;resetList();selected=null;email="";loading=false;snapshot.clear();resumeThread="";getPreferences(MODE_PRIVATE).edit().clear().apply();connectScreen("");}).setNegativeButton("Cancel",null).show();}}).show();
+        new AlertDialog.Builder(this).setTitle("Mail").setItems(names,(d,i)->{if(i<ids.length){if(label.equals(ids[i])&&query.isEmpty())return;label=ids[i];query="";resetList();showInbox();load(false);}else if(i==5){reconnect();}else{new AlertDialog.Builder(this).setMessage("Disconnect Mail? Your Gmail messages will remain in Google.").setPositiveButton("Disconnect",(x,y)->{epoch++;api=null;fastRemovals.reset();reconcileRemovals=false;resetList();selected=null;email="";loading=false;snapshot.clear();resumeThread="";getPreferences(MODE_PRIVATE).edit().clear().apply();connectScreen("");}).setNegativeButton("Cancel",null).show();}}).show();
     }
     void reconnect(){
         if(authenticating||destroyed)return;
-        resumeThread=opened;api=null;resetList();epoch++;if(openTask!=null)openTask.cancel(true);loading=false;connectScreen("");authorize();
+        resumeThread=opened;api=null;fastRemovals.reset();reconcileRemovals=false;resetList();epoch++;if(openTask!=null)openTask.cancel(true);loading=false;connectScreen("");authorize();
     }
     final class Cell {
         final LinearLayout view;final TextView sender,stamp,subject,snippet;
@@ -187,11 +197,11 @@ public final class MainActivity extends Activity {
     JSONObject rowById(String id){for(JSONObject row:rows)if(id.equals(row.optString("id")))return row;return null;}
     void mergePage(List<JSONObject> incoming,boolean append){
         LinkedHashMap<String,JSONObject> map=new LinkedHashMap<>();if(append)for(JSONObject old:rows)map.put(old.optString("id"),old);
-        for(JSONObject t:incoming){String id=t.optString("id");JSONObject old=rowById(id);map.put(id,old!=null&&HistoryCache.newer(old.optString("historyId"),t.optString("historyId"))?old:t);}
-        rows.clear();rows.addAll(map.values());
+        for(JSONObject t:incoming){String id=t.optString("id");if(isInbox()&&fastRemovals.suppressed(id))continue;JSONObject old=rowById(id);map.put(id,old!=null&&HistoryCache.newer(old.optString("historyId"),t.optString("historyId"))?old:t);}
+        rows.clear();rows.addAll(map.values());if(isInbox())rows.removeIf(t->fastRemovals.suppressed(t.optString("id")));
     }
     void load(boolean append){
-        if(api==null){connectScreen("Reconnect Gmail to continue.");return;}if(append&&(listLoading||next.isEmpty()))return;
+        if(api==null){connectScreen("Reconnect Gmail to continue.");return;}if(append&&(listLoading||next.isEmpty()))return;if(!append&&isInbox())fastRemovals.clearConfirmedIfIdle();
         if(listTask!=null)listTask.cancel(true);listLoading=true;int gen=++listEpoch;String l=label,q=query,p=append?next:"";GmailApi c=api;boolean progressive=!append&&rows.isEmpty();
         if(opened.isEmpty()){banner(rows.isEmpty()?"Refreshing…":"Refreshing saved conversations…");renderRows();}
         listTask=listIo.submit(()->{try{
@@ -199,25 +209,47 @@ public final class MainActivity extends Activity {
                 if(destroyed||gen!=listEpoch||api!=c)return;mergePage(partial,false);renderRows();
             }):null);
             runOnUiThread(()->{if(destroyed||gen!=listEpoch||api!=c)return;listLoading=false;mergePage(result.threads,append);next=result.next;pageKnown=true;if(opened.isEmpty()){banner(rows.size()+" loaded");renderRows();}
-                if(!append&&l.equals("INBOX")&&q.isEmpty()){
+                if(!append&&l.equals("INBOX")&&q.isEmpty()&&fastRemovals.size()==0){
                     // Only a confirmed first-page inbox snapshot, never search results or full bodies.
-                    final String account=email;final List<JSONObject> preview=new ArrayList<>(result.threads);
+                    final String account=email;final List<JSONObject> preview=new ArrayList<>(rows);
                     listIo.execute(()->{synchronized(snapshot){if(!destroyed&&api==c)snapshot.save(account,preview);}});
                 }
             });
         }catch(Exception e){runOnUiThread(()->{if(destroyed||gen!=listEpoch||api!=c)return;listLoading=false;if(opened.isEmpty()){banner(problem(e));renderRows();}});}});
     }
+    boolean isInbox(){return label.equals("INBOX")&&query.isEmpty();}
     void open(String id){open(id,false);}
     void open(String id,boolean advancing){
         if(api==null||id.isEmpty())return;if(openTask!=null)openTask.cancel(true);
-        int gen=++epoch;loading=true;opened=id;selected=null;GmailApi c=api;JSONObject row=rowById(id);
+        int gen=++epoch;loading=true;mutationBusy=false;opened=id;selected=null;GmailApi c=api;JSONObject row=rowById(id);
         JSONObject cached=c.cachedFull(id,row==null?"":row.optString("historyId"));
-        if(advancing&&threadBody!=null)showOutgoing();else showReaderLoading(row,"Loading conversation…");
-        openTask=reader.submit(()->{try{JSONObject t=cached!=null?cached:c.thread(id,true);if(cached==null)c.cacheFull(t);List<String> bodies=c.prepareBodies(t);MailDocument rendered=null;try{rendered=MailDocument.build(c,t,bodies);}catch(Exception ignored){}final MailDocument doc=rendered;runOnUiThread(()->presentThread(c,t,bodies,doc,gen,advancing));}
-            catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){
-                loading=false;showReaderLoading(row,problem(e));if(readerProgress!=null)readerProgress.setVisibility(View.GONE);root.addView(button("Retry",()->open(id)));
-                if(e instanceof GmailApi.ApiError&&((GmailApi.ApiError)e).code==401)root.addView(button("Reconnect Gmail",this::reconnect));
-            }});}});
+        Future<JSONObject> prefetched=ahead!=null&&aheadApi==c&&aheadId.equals(id)?ahead:null;
+        if(ahead!=null&&prefetched==null)ahead.cancel(true);ahead=null;aheadId="";aheadApi=null;
+        if(isInbox()&&row!=null)showPreview(row);else if(advancing&&threadBody!=null)showOutgoing();else showReaderLoading(row,"Loading conversation…");
+        openTask=reader.submit(()->{try{
+            JSONObject t=cached;
+            if(t==null&&prefetched!=null)try{t=prefetched.get();}catch(ExecutionException|CancellationException ignored){}
+            if(Thread.currentThread().isInterrupted())return;
+            if(t==null)t=c.thread(id,true);c.cacheFull(t);List<String> bodies=c.prepareBodies(t);MailDocument rendered=null;try{rendered=MailDocument.build(c,t,bodies);}catch(Exception ignored){}
+            final JSONObject completed=t;final MailDocument doc=rendered;runOnUiThread(()->presentThread(c,completed,bodies,doc,gen,advancing));
+        }catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){
+            loading=false;if(isInbox()&&row!=null){showPreview(row);loading=false;banner(problem(e)+" Tap to retry.");readerStatus.setOnClickListener(v->{if(e instanceof GmailApi.ApiError&&((GmailApi.ApiError)e).code==401)reconnect();else open(id);});readerProgress.setVisibility(View.GONE);}
+            else{showReaderLoading(row,problem(e));if(readerProgress!=null)readerProgress.setVisibility(View.GONE);root.addView(button("Retry",()->open(id)));if(e instanceof GmailApi.ApiError&&((GmailApi.ApiError)e).code==401)root.addView(button("Reconnect Gmail",this::reconnect));}
+        }});}});
+    }
+    void preloadNext(GmailApi c,String id){
+        String nextId=ConversationOrder.nextAfter(threadIds(rows),id);if(nextId.isEmpty()||!isInbox())return;JSONObject row=rowById(nextId);if(row==null||c.cachedFull(nextId,row.optString("historyId"))!=null)return;
+        if(ahead!=null)ahead.cancel(true);aheadId=nextId;aheadApi=c;
+        ahead=prefetchIo.submit(()->{JSONObject t=c.thread(nextId,true);c.cacheFull(t);return t;});
+    }
+    void showPreview(JSONObject row){
+        if(readerFrame==null)buildReaderChrome();else releaseForPreview();readerStatus.setOnClickListener(null);readerStatus.setClickable(false);
+        LinearLayout preview=col();pad(preview,16,14);preview.setBackgroundColor(BG);JSONObject last=GmailApi.last(row);
+        String subject=GmailApi.head(last,"Subject");preview.addView(text(subject.isEmpty()?"(No subject)":subject,23,FG,true));
+        TextView sender=text(GmailApi.head(last,"From"),15,MUTED,false);pad(sender,0,8);preview.addView(sender);
+        TextView snippet=text(GmailApi.plain(last.optString("snippet",row.optString("snippet"))),16,FG,false);snippet.setMaxLines(8);snippet.setEllipsize(TextUtils.TruncateAt.END);preview.addView(snippet);
+        selected=row;shownId=row.optString("id");previewVisible=true;bindReaderActions(row);attachReaderBody(preview);preview.setVisibility(View.VISIBLE);
+        banner(fastRemovals.size()>0?"Saving "+fastRemovals.size()+" · Loading conversation…":"Loading conversation…");readerProgress.setVisibility(View.VISIBLE);
     }
     void showReaderLoading(JSONObject row,String message){
         base();LinearLayout bar=row();addIcon(bar,R.drawable.ic_back,"Back to inbox",this::back);weighted(bar,text("Conversation",19,FG,true));root.addView(bar);line(root);
@@ -241,7 +273,7 @@ public final class MainActivity extends Activity {
         banner("Loading next conversation…");if(readerProgress!=null)readerProgress.setVisibility(View.VISIBLE);
     }
     void presentThread(GmailApi c,JSONObject t,List<String> bodies,MailDocument doc,int gen,boolean advancing){
-        if(destroyed||gen!=epoch||api!=c)return;selected=t;showThread(t,bodies,doc,advancing);
+        if(destroyed||gen!=epoch||api!=c)return;selected=t;showThread(t,bodies,doc,advancing);preloadNext(c,t.optString("id"));
         if(GmailApi.label(t,"UNREAD")){
             String id=t.optString("id");
             io.execute(()->{try{
@@ -265,22 +297,20 @@ public final class MainActivity extends Activity {
         threadTools.getChildAt(0).setOnClickListener(v->compose(t));threadTools.getChildAt(1).setOnClickListener(v->mutate(t,"","INBOX",false,false));threadTools.getChildAt(2).setOnClickListener(v->mutate(t,"","",true,trashFolder));
         threadMore.setOnClickListener(v->threadActions(t));
     }
+    void buildReaderChrome(){
+        base();LinearLayout bar=row();addIcon(bar,R.drawable.ic_back,"Back to inbox",this::back);weighted(bar,text("Mail",20,FG,true));
+        threadTools=row();bar.addView(threadTools);threadMore=icon(R.drawable.ic_more,"Conversation actions",()->{});bar.addView(threadMore,new LinearLayout.LayoutParams(dp(48),dp(48)));root.addView(bar);line(root);
+        readerFrame=new FrameLayout(this);readerFrame.setBackgroundColor(BG);root.addView(readerFrame,new LinearLayout.LayoutParams(-1,0,1));
+        readerStatus=text("",12,MUTED,false);readerStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);readerStatus.setBackgroundColor(BG);pad(readerStatus,10,6);readerFrame.addView(readerStatus,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));
+        status=readerStatus;readerProgress=thinProgress();readerFrame.addView(readerProgress,new FrameLayout.LayoutParams(-1,dp(3),Gravity.TOP));
+    }
     void showThread(JSONObject t,List<String> decoded,MailDocument document,boolean advancing){
         final int gen=epoch;loading=true;
-        boolean reuse=advancing&&readerFrame!=null&&threadBody!=null;
-        if(reuse){
-            disposeRetired();retiredBody=threadBody;retiredWeb=mailWeb;retiredDocument=activeDocument;
-            // Stop further network image requests in the archived view, but don't destroy it yet.
-            if(retiredDocument!=null)retiredDocument.closed=true;
-            threadBody=null;mailWeb=null;activeDocument=null;
-        }else{
-            base();LinearLayout bar=row();addIcon(bar,R.drawable.ic_back,"Back to inbox",this::back);weighted(bar,text("Mail",20,FG,true));
-            threadTools=row();bar.addView(threadTools);threadMore=icon(R.drawable.ic_more,"Conversation actions",()->{});bar.addView(threadMore,new LinearLayout.LayoutParams(dp(48),dp(48)));root.addView(bar);line(root);
-            readerFrame=new FrameLayout(this);readerFrame.setBackgroundColor(BG);root.addView(readerFrame,new LinearLayout.LayoutParams(-1,0,1));
-            readerStatus=text("",12,MUTED,false);readerStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);readerStatus.setBackgroundColor(BG);pad(readerStatus,10,6);readerFrame.addView(readerStatus,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));
-            status=readerStatus;readerProgress=thinProgress();readerFrame.addView(readerProgress,new FrameLayout.LayoutParams(-1,dp(3),Gravity.TOP));
-        }
-        bindReaderActions(t);renderPending=true;banner(reuse?"Loading next conversation…":"Loading conversation…");readerProgress.setVisibility(View.VISIBLE);
+        boolean reuse=(advancing||previewVisible)&&readerFrame!=null&&threadBody!=null;
+        if(reuse){disposeRetired();retiredBody=threadBody;retiredWeb=mailWeb;retiredDocument=activeDocument;if(retiredDocument!=null)retiredDocument.closed=true;threadBody=null;mailWeb=null;activeDocument=null;}
+        else buildReaderChrome();
+        previewVisible=false;bindReaderActions(t);renderPending=true;
+        banner(fastRemovals.size()>0?"Saving "+fastRemovals.size()+" · Loading conversation…":"Loading conversation…");readerProgress.setVisibility(View.VISIBLE);
         if(document!=null){try{showFormatted(t,decoded,document,gen);}catch(Exception ignored){fallbackReader(t,decoded,gen);}}else fallbackReader(t,decoded,gen);
     }
     void attachReaderBody(View body){
@@ -289,12 +319,12 @@ public final class MainActivity extends Activity {
     }
     void revealReader(View incoming,int gen){
         if(destroyed||gen!=epoch||threadBody!=incoming||!renderPending)return;
-        renderPending=false;banner("");readerProgress.setVisibility(View.GONE);
+        renderPending=false;banner(fastRemovals.size()>0?"Saving "+fastRemovals.size()+" change(s)…":"");readerProgress.setVisibility(View.GONE);
         // The outgoing view remains fully opaque underneath the incoming one.
         // A single compositor-only fade begins only when the new WebView can draw.
         boolean fade=retiredBody!=null&&ValueAnimator.areAnimatorsEnabled();
         incoming.setAlpha(fade?0f:1f);incoming.setVisibility(View.VISIBLE);
-        Runnable finished=()->{if(destroyed||gen!=epoch||threadBody!=incoming)return;disposeRetired();incoming.setAlpha(1f);if(incoming instanceof WebView)((WebView)incoming).getSettings().setOffscreenPreRaster(false);loading=false;};
+        Runnable finished=()->{if(destroyed||gen!=epoch||threadBody!=incoming)return;disposeRetired();incoming.setAlpha(1f);if(incoming instanceof WebView)((WebView)incoming).getSettings().setOffscreenPreRaster(false);shownId=opened;loading=false;};
         if(fade)incoming.animate().alpha(1f).setDuration(180).setInterpolator(new android.view.animation.DecelerateInterpolator()).withEndAction(finished).start();else finished.run();
     }
     void fallbackReader(JSONObject t,List<String> decoded,int gen){
@@ -328,7 +358,7 @@ public final class MainActivity extends Activity {
                 String external=HtmlMail.external(url);if(!external.isEmpty())try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(external)));}catch(Exception e){toast("No app can open this link");}return true;
             }
             @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
-                if(view==retiredWeb){disposeRetired();return true;}
+                if(deferredWebs.contains(view)){destroyDeferred(view);return true;}if(view==retiredWeb){disposeRetired();return true;}
                 if(view==mailWeb&&!destroyed&&epoch==gen){fallbackReader(t,decoded,gen);return true;}
                 if(view.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)view.getParent()).removeView(view);view.destroy();return true;
             }
@@ -346,14 +376,16 @@ public final class MainActivity extends Activity {
             List<JSONObject> attachments=new ArrayList<>();GmailApi.attachments(m.optJSONObject("payload"),attachments);for(JSONObject a:attachments){String name=a.optString("filename","Attachment");section.addView(button("Save "+name,()->saveAttachment(m.optString("id"),a)));}content.addView(section);line(content);}
         return s;
     }
-    void threadActions(JSONObject t){if(loading||!opened.equals(t.optString("id")))return;boolean starred=GmailApi.label(t,"STARRED");String[] a={starred?"Remove star":"Star","Mark unread","Archive",label.equals("TRASH")?"Restore":"Move to Trash","Reload images"};new AlertDialog.Builder(this).setItems(a,(d,i)->{if(i==0)mutate(t,starred?"":"STARRED",starred?"STARRED":"",false,false);if(i==1)mutate(t,"UNREAD","",false,false);if(i==2)mutate(t,"","INBOX",false,false);if(i==3)mutate(t,"","",true,label.equals("TRASH"));if(i==4)open(t.optString("id"));}).show();}
+    void threadActions(JSONObject t){if(loading||previewVisible||!opened.equals(t.optString("id")))return;boolean starred=GmailApi.label(t,"STARRED");String[] a={starred?"Remove star":"Star","Mark unread","Archive",label.equals("TRASH")?"Restore":"Move to Trash","Reload images"};new AlertDialog.Builder(this).setItems(a,(d,i)->{if(i==0)mutate(t,starred?"":"STARRED",starred?"STARRED":"",false,false);if(i==1)mutate(t,"UNREAD","",false,false);if(i==2)mutate(t,"","INBOX",false,false);if(i==3)mutate(t,"","",true,label.equals("TRASH"));if(i==4)open(t.optString("id"));}).show();}
     static List<String> threadIds(List<JSONObject> threads){
         List<String> ids=new ArrayList<>();for(JSONObject item:threads)ids.add(item.optString("id"));return ids;
     }
     void mutate(JSONObject t,String add,String remove,boolean trash,boolean restore){
         String id=t.optString("id");
-        if(api==null||loading||!id.equals(opened))return;
-        loading=true;beginMutationFeedback(add,remove,trash,restore);GmailApi c=api;int gen=epoch;
+        if(api==null||!id.equals(opened))return;
+        if(isInbox()&&(trash&&!restore||remove.equals("INBOX"))&&shownId.equals(id)&&rowById(id)!=null&&!mutationBusy&&!composeOpen){fastRemove(t,trash);return;}
+        if(loading||mutationBusy)return;
+        loading=true;mutationBusy=true;beginMutationFeedback(add,remove,trash,restore);GmailApi c=api;int gen=epoch;
         final String actionLabel=label,actionQuery=query;
         final boolean advance=(trash&&!restore)||remove.equals("INBOX");
         io.execute(()->{try{JSONObject update=null;if(trash)c.trash(id,restore);else update=c.modify(id,add,remove);final JSONObject labels=update;
@@ -378,7 +410,7 @@ public final class MainActivity extends Activity {
                     listIo.execute(()->{synchronized(snapshot){if(!destroyed&&api==c){if(inbox)snapshot.save(account,preview);else snapshot.clear();}}});
                 }
                 if(stillHere){
-                    loading=false;
+                    loading=false;mutationBusy=false;
                     if(advance&&!successor.isEmpty()){open(successor,true);return;}
                     if(advance&&before.contains(id)&&(!next.isEmpty()||!pageKnown||wasLoading)){
                         advancePage(c,new HashSet<>(before),id,GmailApi.last(t).optLong("internalDate",0));return;
@@ -387,11 +419,42 @@ public final class MainActivity extends Activity {
                 }
                 if(opened.isEmpty()&&(!advance||rows.isEmpty()||wasLoading))load(false);
             });
-        }catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){loading=false;endMutationFeedback();banner(problem(e));}});}});
+        }catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){loading=false;mutationBusy=false;endMutationFeedback();banner(problem(e));}});}});
+    }
+    void fastRemove(JSONObject t,boolean trash){
+        String id=t.optString("id");GmailApi c=api;List<String> before=threadIds(rows);int index=before.indexOf(id);
+        if(c==null||index<0||!shownId.equals(opened)||!shownId.equals(id)||fastRemovals.suppressed(id))return;
+        if(fastRemovals.size()>=50){toast("Saving earlier changes; please wait a moment.");return;}
+        JSONObject original=rows.get(index);String previous=index==0?"":before.get(index-1),successor=ConversationOrder.nextAfter(before,id);
+        Removal removal=new Removal(original,previous,successor,index,trash);if(!fastRemovals.enqueue(id,removal))return;
+        rows.remove(index);if(listLoading){listEpoch++;if(listTask!=null)listTask.cancel(true);listLoading=false;pageKnown=false;}
+        // Queue only the exact inbox conversation the user tapped, in tap order.
+        // Navigation is immediate; no Gmail request or animation is on this path.
+        archiveIo.execute(()->{try{if(trash)c.trash(id,false);else c.modify(id,"","INBOX");runOnUiThread(()->finishFastRemoval(c,id,true,null));}
+            catch(Exception error){runOnUiThread(()->finishFastRemoval(c,id,false,error));}});
+        if(!successor.isEmpty()){open(successor,true);return;}
+        if(!next.isEmpty()||!pageKnown){if(openTask!=null)openTask.cancel(true);showReaderLoading(null,"Saving change · Loading next conversation…");advancePage(c,new HashSet<>(before),id,GmailApi.last(t).optLong("internalDate",0));return;}
+        if(openTask!=null)openTask.cancel(true);epoch++;loading=false;showInbox();
+    }
+    void finishFastRemoval(GmailApi c,String id,boolean success,Exception error){
+        if(destroyed||api!=c)return;Removal entry=success?fastRemovals.succeed(id):fastRemovals.fail(id);if(entry==null)return;
+        if(!success){
+            reconcileRemovals=true;
+            if(isInbox()&&rowById(id)==null)rows.add(FastRemovalQueue.restoreIndex(threadIds(rows),entry.previous,entry.next,entry.index),entry.row);
+            String subject=GmailApi.head(GmailApi.last(entry.row),"Subject");toast((entry.trash?"Couldn't move to Trash: ":"Couldn't archive: ")+(subject.isEmpty()?"conversation":subject)+". Returned to inbox; refresh to check Gmail.");
+        }else if(isInbox())rows.removeIf(x->id.equals(x.optString("id")));
+        else if(entry.trash&&!label.equals("TRASH"))rows.removeIf(x->id.equals(x.optString("id")));
+        renderRows();
+        if(fastRemovals.size()==0){
+            if(reconcileRemovals&&isInbox()){reconcileRemovals=false;load(false);}
+            else{boolean inbox=isInbox();List<JSONObject> preview=inbox?new ArrayList<>(rows):Collections.emptyList();String account=email;listIo.execute(()->{synchronized(snapshot){if(!destroyed&&api==c){if(inbox)snapshot.save(account,preview);else snapshot.clear();}}});}
+        }
+        if(opened.isEmpty())banner(rows.size()+" loaded"+(fastRemovals.size()>0?" · Saving "+fastRemovals.size():""));
+        else if(!mutationBusy&&!loading)banner(fastRemovals.size()>0?"Saving "+fastRemovals.size()+" change(s)…":"");
     }
     void advancePage(GmailApi c,Set<String> seen,String processed,long anchorMillis){
         // At a page boundary, keep the reader visible and retrieve the following page only.
-        int gen=++epoch,listGen=++listEpoch;String l=label,q=query,p=next;
+        int gen=++epoch,listGen=++listEpoch;String l=label,q=query,p=next;if(isInbox())seen.addAll(fastRemovals.suppressedIds());
         if(listTask!=null)listTask.cancel(true);listLoading=true;loading=true;selected=null;
         if(threadBody!=null)showOutgoing();else showReaderLoading(null,"Loading next conversation…");
         listTask=listIo.submit(()->{try{
@@ -411,7 +474,7 @@ public final class MainActivity extends Activity {
                 // The prior mutation is confirmed; don't bring its row back from a stale page.
                 incoming.removeIf(x->processed.equals(x.optString("id")));
                 mergePage(incoming,true);next=following;pageKnown=true;
-                if(gen==epoch){if(!chosen.isEmpty())open(chosen,true);else{loading=false;showInbox();animateIn(inboxList,-8);}}
+                if(gen==epoch){if(!chosen.isEmpty()&&!fastRemovals.suppressed(chosen))open(chosen,true);else{loading=false;showInbox();animateIn(inboxList,-8);}}
                 else if(opened.isEmpty()){banner(rows.size()+" loaded");renderRows();}
             });
         }catch(Exception e){runOnUiThread(()->{if(destroyed||api!=c||listGen!=listEpoch)return;listLoading=false;
@@ -422,7 +485,7 @@ public final class MainActivity extends Activity {
     void saveAttachment(String id,JSONObject p){if(loading)return;saveMsg=id;savePart=p;String mime=p.optString("mimeType","application/octet-stream");Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE,p.optString("filename","attachment"));try{startActivityForResult(i,SAVE);}catch(Exception e){toast("No file picker available");}}
     EditText field(LinearLayout c,String hint,String value,boolean multi){EditText e=new EditText(this);e.setHint(hint);e.setText(value);e.setTextSize(16);e.setSingleLine(!multi);e.setInputType(multi?android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE:android.text.InputType.TYPE_CLASS_TEXT);if(multi){e.setMinLines(5);e.setGravity(Gravity.TOP);}c.addView(e,new LinearLayout.LayoutParams(-1,-2));return e;}
     void compose(JSONObject thread){
-        if(api==null||composeOpen||loading)return;composeOpen=true;JSONObject m=thread==null?null:GmailApi.last(thread);String to="",sub="",mid="",refs="",threadId="";
+        if(api==null||composeOpen||loading||(thread!=null&&previewVisible))return;composeOpen=true;JSONObject m=thread==null?null:GmailApi.last(thread);String to="",sub="",mid="",refs="",threadId="";
         if(m!=null){String sender=GmailApi.head(m,"Reply-To");if(sender.isEmpty())sender=GmailApi.head(m,"From");try{to=MailMime.address(sender);if(to.equalsIgnoreCase(email))to=MailMime.recipients(GmailApi.head(m,"To"));}catch(IllegalArgumentException ignored){to="";}sub=GmailApi.head(m,"Subject");if(!sub.toLowerCase(Locale.ROOT).startsWith("re:"))sub="Re: "+sub;mid=GmailApi.head(m,"Message-ID");refs=GmailApi.head(m,"References");threadId=thread.optString("id");}
         final String messageId=mid,reference=(refs+" "+mid).trim(),tid=threadId;LinearLayout c=col();pad(c,18,6);ScrollView sv=new ScrollView(this);sv.addView(c);
         EditText recipient=field(c,"To (comma-separated)",to,false),cc=field(c,"Cc", "",false),bcc=field(c,"Bcc","",false),subject=field(c,"Subject",sub,false),message=field(c,"Message","",true);
@@ -430,7 +493,7 @@ public final class MainActivity extends Activity {
         dialog.setOnDismissListener(x->composeOpen=false);
         dialog.setOnShowListener(x->{Button send=dialog.getButton(AlertDialog.BUTTON_POSITIVE);send.setOnClickListener(v->{String raw;try{raw=MailMime.message(email,recipient.getText().toString(),cc.getText().toString(),bcc.getText().toString(),subject.getText().toString(),message.getText().toString(),messageId,reference);}catch(IllegalArgumentException e){notice.setText(e.getMessage());return;}GmailApi client=api;if(client==null){notice.setText("Reconnect Gmail first");return;}send.setEnabled(false);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);dialog.setCancelable(false);notice.setText("Sending…");io.execute(()->{try{client.send(raw,tid);runOnUiThread(()->{if(destroyed)return;dialog.dismiss();toast("Sent");if(opened.isEmpty())load(false);else open(opened);});}catch(Exception e){runOnUiThread(()->{if(destroyed)return;notice.setText(problem(e)+" If unsure, check Sent before retrying.");send.setEnabled(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);dialog.setCancelable(true);});}});});});dialog.show();
     }
-    void back(){if(!opened.isEmpty()){epoch++;if(openTask!=null)openTask.cancel(true);loading=false;showInbox();animateIn(inboxList,-8);if((rows.isEmpty()||!pageKnown)&&!listLoading)load(false);}else super.onBackPressed();}
+    void back(){if(!opened.isEmpty()){epoch++;if(openTask!=null)openTask.cancel(true);loading=false;mutationBusy=false;showInbox();animateIn(inboxList,-8);if((rows.isEmpty()||!pageKnown)&&!listLoading)load(false);}else super.onBackPressed();}
     @Override public void onBackPressed(){back();}
-    @Override protected void onDestroy(){destroyed=true;handler.removeCallbacksAndMessages(null);disposeMailWeb();if(listTask!=null)listTask.cancel(true);if(openTask!=null)openTask.cancel(true);listIo.shutdownNow();reader.shutdownNow();io.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){destroyed=true;handler.removeCallbacksAndMessages(null);disposeMailWeb();for(WebView web:new ArrayList<>(deferredWebs))destroyDeferred(web);if(listTask!=null)listTask.cancel(true);if(openTask!=null)openTask.cancel(true);listIo.shutdownNow();reader.shutdownNow();prefetchIo.shutdownNow();archiveIo.shutdown();io.shutdownNow();super.onDestroy();}
 }
