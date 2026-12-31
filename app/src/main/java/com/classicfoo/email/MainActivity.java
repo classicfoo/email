@@ -31,8 +31,8 @@ public final class MainActivity extends Activity {
     final List<JSONObject> rows=new ArrayList<>();
     final Handler handler=new Handler(Looper.getMainLooper());
     LinearLayout root,head; TextView status,empty; ListView inboxList; RowsAdapter adapter; EditText search;
-    GmailApi api; String email="",label="INBOX",query="",next="",opened="";
-    boolean loading,listLoading,authenticating,destroyed,composeOpen; int epoch,listEpoch,scrollIndex,scrollOffset;
+    volatile GmailApi api; InboxSnapshot snapshot; String email="",label="INBOX",query="",next="",opened="",resumeThread="";
+    boolean loading,listLoading,authenticating,composeOpen; volatile boolean destroyed; int epoch,listEpoch,scrollIndex,scrollOffset;
     JSONObject selected; String saveMsg; JSONObject savePart;
     int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     TextView text(String v,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(v);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(Typeface.DEFAULT,Typeface.BOLD);return t;}
@@ -48,14 +48,14 @@ public final class MainActivity extends Activity {
     void banner(String value){if(status!=null)status.setText(value);}
     void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     String saved(){return getPreferences(MODE_PRIVATE).getString("account","");}
-    @Override public void onCreate(Bundle b){super.onCreate(b);connectScreen("");if(!saved().isEmpty())authorize();}
+    @Override public void onCreate(Bundle b){super.onCreate(b);snapshot=new InboxSnapshot(this);connectScreen("");if(!saved().isEmpty())authorize();}
     void connectScreen(String error){
         base();LinearLayout c=col();c.setGravity(Gravity.CENTER);pad(c,28,24);root.addView(c,new LinearLayout.LayoutParams(-1,-1));
         TextView title=text("Mail",34,FG,true);c.addView(title);
         TextView sub=text("A simple personal Gmail client",16,MUTED,false);pad(sub,0,10);c.addView(sub);
         TextView note=text("Sign in with your Google account. Your email is fetched directly from Gmail; this app has no external server.",15,MUTED,false);note.setGravity(Gravity.CENTER);pad(note,0,12);c.addView(note);
         status=text(error,14,MUTED,false);status.setGravity(Gravity.CENTER);c.addView(status);
-        c.addView(button("Connect Gmail",this::authorize));if(!saved().isEmpty())c.addView(button("Choose another account",()->{getPreferences(MODE_PRIVATE).edit().remove("account").apply();authorize();}));
+        c.addView(button("Connect Gmail",this::authorize));if(!saved().isEmpty())c.addView(button("Choose another account",()->{snapshot.clear();resumeThread="";getPreferences(MODE_PRIVATE).edit().remove("account").apply();authorize();}));
         c.addView(button("Setup information",()->new AlertDialog.Builder(this).setTitle("Google authorization").setMessage("Mail requires an Android OAuth client registered for com.classicfoo.email, the installed signing certificate and the Gmail API enabled. Only use your own Google account. No password is stored.").setPositiveButton("OK",null).show()));
     }
     void authorize(){
@@ -70,10 +70,23 @@ public final class MainActivity extends Activity {
     void authorized(AuthorizationResult result){
         authenticating=false;String token=result.getAccessToken();
         if(token==null||token.isEmpty()||!result.getGrantedScopes().contains(SCOPE)){banner("Gmail permission was not granted.");return;}
-        final GmailApi client=new GmailApi(token);banner("Checking Gmail account…");
-        io.execute(()->{try{String addr=client.profile();runOnUiThread(()->{if(destroyed)return;api=client;email=addr;getPreferences(MODE_PRIVATE).edit().putString("account",addr).apply();rows.clear();next="";scrollIndex=scrollOffset=0;opened="";selected=null;showInbox();load(false);});}catch(Exception e){runOnUiThread(()->{if(!destroyed)banner(problem(e));});}});
+        final GmailApi client=new GmailApi(token);final String expected=saved();
+        if(!expected.isEmpty())client.session.setRenew(new GoogleTokenRenewal(this,expected,SCOPE));
+        authenticating=true;banner("Checking Gmail account…");
+        io.execute(()->{try{
+            String addr=client.profile();
+            if(!expected.isEmpty()&&!expected.equalsIgnoreCase(addr))throw new IOException("Account changed");
+            client.session.setRenew(new GoogleTokenRenewal(this,addr,SCOPE));
+            List<JSONObject> cached=snapshot.load(addr);client.seedMetadata(cached);
+            runOnUiThread(()->{if(destroyed)return;authenticating=false;api=client;email=addr;getPreferences(MODE_PRIVATE).edit().putString("account",addr).apply();
+                rows.clear();next="";scrollIndex=scrollOffset=0;opened="";selected=null;
+                label="INBOX";query="";rows.addAll(cached);showInbox();load(false);
+                String resume=resumeThread;resumeThread="";if(!resume.isEmpty())open(resume);
+            });
+        }catch(Exception e){runOnUiThread(()->{if(!destroyed){authenticating=false;banner(problem(e));}});}});
+
     }
-    String problem(Exception e){if(e instanceof GmailApi.ApiError){int c=((GmailApi.ApiError)e).code;if(c==401)return "Google session expired. Reconnect Gmail.";if(c==403)return "Gmail access denied. Check Google permission and API setup.";if(c==429)return "Too many requests. Try again shortly.";return "Gmail request failed ("+c+"). Try again.";}return "Couldn't reach Gmail. Check your connection and try again.";}
+    String problem(Exception e){if(e instanceof GmailApi.ApiError){int c=((GmailApi.ApiError)e).code;if(c==401)return "Google needs you to reconnect Gmail.";if(c==403)return "Gmail access denied. Check Google permission and API setup.";if(c==429)return "Too many requests. Try again shortly.";return "Gmail request failed ("+c+"). Try again.";}return "Couldn't reach Gmail. Check your connection and try again.";}
     @Override protected void onActivityResult(int req,int result,Intent data){super.onActivityResult(req,result,data);
         if(req==AUTH){authenticating=false;if(result!=RESULT_OK||data==null){banner("Sign-in cancelled.");return;}try{authorized(Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data));}catch(Exception e){banner("Google could not authorize Gmail.");}}
         if(req==SAVE&&result==RESULT_OK&&data!=null&&data.getData()!=null&&savePart!=null){Uri out=data.getData();JSONObject part=savePart;String msg=saveMsg;GmailApi c=api;savePart=null;saveMsg=null;if(c==null)return;io.execute(()->{try{byte[] bytes=c.attachment(msg,part);try(OutputStream os=getContentResolver().openOutputStream(out,"w")){if(os==null)throw new IOException();os.write(bytes);}runOnUiThread(()->toast("Attachment saved"));}catch(Exception e){runOnUiThread(()->toast("Couldn't save attachment."));}});}
@@ -104,7 +117,11 @@ public final class MainActivity extends Activity {
     void folders(){
         String[] names={"Inbox","Starred","Sent","All mail","Trash","Reconnect Gmail","Disconnect and clear local session"};
         String[] ids={"INBOX","STARRED","SENT","","TRASH"};
-        new AlertDialog.Builder(this).setTitle("Mail").setItems(names,(d,i)->{if(i<ids.length){if(label.equals(ids[i])&&query.isEmpty())return;label=ids[i];query="";resetList();showInbox();load(false);}else if(i==5){api=null;resetList();epoch++;loading=false;connectScreen("");authorize();}else{new AlertDialog.Builder(this).setMessage("Disconnect Mail? Your Gmail messages will remain in Google.").setPositiveButton("Disconnect",(x,y)->{epoch++;api=null;resetList();selected=null;email="";loading=false;getPreferences(MODE_PRIVATE).edit().clear().apply();connectScreen("");}).setNegativeButton("Cancel",null).show();}}).show();
+        new AlertDialog.Builder(this).setTitle("Mail").setItems(names,(d,i)->{if(i<ids.length){if(label.equals(ids[i])&&query.isEmpty())return;label=ids[i];query="";resetList();showInbox();load(false);}else if(i==5){reconnect();}else{new AlertDialog.Builder(this).setMessage("Disconnect Mail? Your Gmail messages will remain in Google.").setPositiveButton("Disconnect",(x,y)->{epoch++;api=null;resetList();selected=null;email="";loading=false;snapshot.clear();resumeThread="";getPreferences(MODE_PRIVATE).edit().clear().apply();connectScreen("");}).setNegativeButton("Cancel",null).show();}}).show();
+    }
+    void reconnect(){
+        if(authenticating||destroyed)return;
+        resumeThread=opened;api=null;resetList();epoch++;if(openTask!=null)openTask.cancel(true);loading=false;connectScreen("");authorize();
     }
     final class Cell {
         final LinearLayout view;final TextView sender,stamp,subject,snippet;
@@ -147,12 +164,18 @@ public final class MainActivity extends Activity {
     void load(boolean append){
         if(api==null){connectScreen("Reconnect Gmail to continue.");return;}if(append&&(listLoading||next.isEmpty()))return;
         if(listTask!=null)listTask.cancel(true);listLoading=true;int gen=++listEpoch;String l=label,q=query,p=append?next:"";GmailApi c=api;boolean progressive=!append&&rows.isEmpty();
-        if(opened.isEmpty()){banner("Refreshing…");renderRows();}
+        if(opened.isEmpty()){banner(rows.isEmpty()?"Refreshing…":"Refreshing saved conversations…");renderRows();}
         listTask=listIo.submit(()->{try{
             GmailApi.Page result=c.list(l,q,p,progressive?partial->runOnUiThread(()->{
                 if(destroyed||gen!=listEpoch||api!=c)return;mergePage(partial,false);renderRows();
             }):null);
-            runOnUiThread(()->{if(destroyed||gen!=listEpoch||api!=c)return;listLoading=false;mergePage(result.threads,append);next=result.next;if(opened.isEmpty()){banner(rows.size()+" loaded");renderRows();}});
+            runOnUiThread(()->{if(destroyed||gen!=listEpoch||api!=c)return;listLoading=false;mergePage(result.threads,append);next=result.next;if(opened.isEmpty()){banner(rows.size()+" loaded");renderRows();}
+                if(!append&&l.equals("INBOX")&&q.isEmpty()){
+                    // Only a confirmed first-page inbox snapshot, never search results or full bodies.
+                    final String account=email;final List<JSONObject> preview=new ArrayList<>(result.threads);
+                    listIo.execute(()->{synchronized(snapshot){if(!destroyed&&api==c)snapshot.save(account,preview);}});
+                }
+            });
         }catch(Exception e){runOnUiThread(()->{if(destroyed||gen!=listEpoch||api!=c)return;listLoading=false;if(opened.isEmpty()){banner(problem(e));renderRows();}});}});
     }
     void open(String id){
@@ -161,7 +184,10 @@ public final class MainActivity extends Activity {
         JSONObject cached=c.cachedFull(id,row==null?"":row.optString("historyId"));
         base();LinearLayout bar=row();addIcon(bar,R.drawable.ic_back,"Back to inbox",this::back);weighted(bar,text("Conversation",19,FG,true));root.addView(bar);status=text("Loading conversation…",15,MUTED,false);pad(status,16,12);root.addView(status);
         openTask=reader.submit(()->{try{JSONObject t=cached!=null?cached:c.thread(id,true);if(cached==null)c.cacheFull(t);List<String> bodies=c.prepareBodies(t);runOnUiThread(()->presentThread(c,t,bodies,gen));}
-            catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c)banner(problem(e));});}});
+            catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){
+                banner(problem(e));root.addView(button("Retry",()->open(id)));
+                if(e instanceof GmailApi.ApiError&&((GmailApi.ApiError)e).code==401)root.addView(button("Reconnect Gmail",this::reconnect));
+            }});}});
     }
     void presentThread(GmailApi c,JSONObject t,List<String> bodies,int gen){
         if(destroyed||gen!=epoch||api!=c)return;selected=t;showThread(t,bodies);

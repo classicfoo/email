@@ -9,15 +9,29 @@ import java.util.concurrent.*;
 import java.util.function.Consumer;
 
 final class GmailApi {
-    final String token;
+    final TokenRecovery session;
     private final HistoryCache<JSONObject> metadataCache=new HistoryCache<>(240);
     private final HistoryCache<JSONObject> fullCache=new HistoryCache<>(6,120_000);
     private final HistoryCache<String> bodies=new HistoryCache<>(30,120_000);
     private static final String BASE="https://gmail.googleapis.com/gmail/v1/users/me/";
-    GmailApi(String token){this.token=token;}
+    GmailApi(String token){this.session=new TokenRecovery(token);}
     static final class ApiError extends IOException{final int code;ApiError(int code){super("Gmail request failed ("+code+")");this.code=code;}}
     static String enc(String s){try{return URLEncoder.encode(s,"UTF-8");}catch(java.io.UnsupportedEncodingException impossible){throw new AssertionError(impossible);}}
     JSONObject request(String method,String path,JSONObject data)throws Exception{
+        String token=session.current();
+        try{return requestOnce(method,path,data,token);}
+        catch(ApiError error){
+            // Only retry a definitive 401, never an ambiguous network failure or 5xx.
+            if(error.code!=401)throw error;
+            String refreshed;
+            try{refreshed=session.recover(token);}
+            catch(InterruptedException interrupted){throw interrupted;}
+            catch(Exception renewalFailed){throw error;}
+            if(refreshed==null)throw error;
+            return requestOnce(method,path,data,refreshed);
+        }
+    }
+    private JSONObject requestOnce(String method,String path,JSONObject data,String token)throws Exception{
         HttpURLConnection h=(HttpURLConnection)new URL(BASE+path).openConnection();
         h.setInstanceFollowRedirects(false);h.setConnectTimeout(15000);h.setReadTimeout(25000);h.setRequestMethod(method);h.setRequestProperty("Authorization","Bearer "+token);h.setRequestProperty("Accept","application/json");
         try{
@@ -53,6 +67,9 @@ final class GmailApi {
         return result;
     }
     void invalidate(String id){metadataCache.remove(id);fullCache.remove(id);}
+    void seedMetadata(List<JSONObject> rows){
+        for(JSONObject row:rows)metadataCache.put(row.optString("id"),row.optString("historyId"),row);
+    }
     JSONObject metadata(JSONObject summary)throws Exception{
         String id=summary.getString("id"),version=summary.optString("historyId");
         JSONObject hit=metadataCache.get(id,version);if(hit!=null)return hit;
