@@ -6,9 +6,13 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.Consumer;
 
 final class GmailApi {
     final String token;
+    private final HistoryCache<JSONObject> metadataCache=new HistoryCache<>(240);
+    private final HistoryCache<JSONObject> fullCache=new HistoryCache<>(6,120_000);
+    private final HistoryCache<String> bodies=new HistoryCache<>(30,120_000);
     private static final String BASE="https://gmail.googleapis.com/gmail/v1/users/me/";
     GmailApi(String token){this.token=token;}
     static final class ApiError extends IOException{final int code;ApiError(int code){super("Gmail request failed ("+code+")");this.code=code;}}
@@ -23,20 +27,79 @@ final class GmailApi {
         }finally{h.disconnect();}
     }
     String profile()throws Exception{return request("GET","profile",null).getString("emailAddress");}
-    JSONObject thread(String id,boolean full)throws Exception{return request("GET","threads/"+enc(id)+(full?"?format=full":"?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date"),null);}
+    JSONObject thread(String id,boolean full)throws Exception{
+        String path="threads/"+enc(id)+(full?"?format=full":"?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&fields="+enc("id,historyId,snippet,messages(id,labelIds,internalDate,snippet,payload(headers))"));
+        return request("GET",path,null);
+    }
+    JSONObject cachedFull(String id,String version){return fullCache.get(id,version);}
+    static boolean smallThread(JSONObject t){
+        long total=0;JSONArray messages=messages(t);
+        for(int i=0;i<messages.length();i++){JSONObject m=messages.optJSONObject(i);if(m==null)return false;total+=m.optLong("sizeEstimate",750_001);if(total>550_000)return false;}
+        return t.toString().length()<=750_000;
+    }
+    void cacheFull(JSONObject t){
+        // Do not retain huge inline attachments or bodies in a memory-constrained phone.
+        if(smallThread(t))fullCache.put(t.optString("id"),t.optString("historyId"),t);
+    }
+    List<String> prepareBodies(JSONObject t){
+        JSONArray messages=messages(t);List<String> result=new ArrayList<>();
+        for(int i=0;i<messages.length();i++){
+            JSONObject m=messages.optJSONObject(i);if(m==null){result.add("");continue;}
+            String id=m.optString("id"),version=m.optString("historyId",t.optString("historyId"));
+            String body=bodies.get(id,version);
+            if(body==null){body=body(m);if(body.length()<=128_000)bodies.put(id,version,body);}
+            result.add(body);
+        }
+        return result;
+    }
+    void invalidate(String id){metadataCache.remove(id);fullCache.remove(id);}
+    JSONObject metadata(JSONObject summary)throws Exception{
+        String id=summary.getString("id"),version=summary.optString("historyId");
+        JSONObject hit=metadataCache.get(id,version);if(hit!=null)return hit;
+        JSONObject t=thread(id,false);
+        if(t.optString("snippet").isEmpty()&&!summary.optString("snippet").isEmpty())t.put("snippet",summary.optString("snippet"));
+        metadataCache.put(id,t.optString("historyId"),t);return t;
+    }
     static final class Page{final List<JSONObject> threads;final String next;Page(List<JSONObject> t,String n){threads=t;next=n;}}
-    Page list(String label,String query,String page)throws Exception{
-        String path="threads?maxResults=20"+("TRASH".equals(label)?"&includeSpamTrash=true":"")+(label.isEmpty()?"":"&labelIds="+enc(label))+(query.isEmpty()?"":"&q="+enc(query))+(page.isEmpty()?"":"&pageToken="+enc(page));
+    Page list(String label,String query,String page,Consumer<List<JSONObject>> progress)throws Exception{
+        String path="threads?maxResults=20&fields="+enc("nextPageToken,threads(id,historyId,snippet)")+
+            ("TRASH".equals(label)?"&includeSpamTrash=true":"")+(label.isEmpty()?"":"&labelIds="+enc(label))+
+            (query.isEmpty()?"":"&q="+enc(query))+(page.isEmpty()?"":"&pageToken="+enc(page));
         JSONObject o=request("GET",path,null);JSONArray a=o.optJSONArray("threads");List<JSONObject> rows=new ArrayList<>();
-        if(a!=null){ExecutorService pool=Executors.newFixedThreadPool(4);try{List<Future<JSONObject>> futures=new ArrayList<>();for(int i=0;i<a.length();i++){String id=a.getJSONObject(i).getString("id");futures.add(pool.submit(()->thread(id,false)));}for(Future<JSONObject> f:futures)try{rows.add(f.get());}catch(ExecutionException e){Throwable t=e.getCause();if(t instanceof ApiError&&((ApiError)t).code==404)continue;if(t instanceof Exception)throw(Exception)t;throw e;}}finally{pool.shutdownNow();}}
+        if(a!=null){
+            ExecutorService pool=Executors.newFixedThreadPool(6);
+            try{
+                List<Future<JSONObject>> futures=new ArrayList<>();
+                for(int i=0;i<a.length();i++){JSONObject summary=a.getJSONObject(i);futures.add(pool.submit(()->metadata(summary)));}
+                for(int i=0;i<futures.size();i++){
+                    try{rows.add(futures.get(i).get());}
+                    catch(ExecutionException e){Throwable t=e.getCause();if(t instanceof ApiError&&((ApiError)t).code==404)continue;if(t instanceof Exception)throw(Exception)t;throw e;}
+                    // Keep server order while rendering the first few conversations before the full page.
+                    if(progress!=null&&(i==0||((i+1)%5==0)))progress.accept(new ArrayList<>(rows));
+                }
+            }finally{pool.shutdownNow();}
+        }
         return new Page(rows,o.optString("nextPageToken",""));
     }
-    void modify(String id,String add,String remove)throws Exception{
-        JSONObject o=new JSONObject();if(!add.isEmpty())o.put("addLabelIds",new JSONArray().put(add));if(!remove.isEmpty())o.put("removeLabelIds",new JSONArray().put(remove));request("POST","threads/"+enc(id)+"/modify",o);
+    JSONObject modify(String id,String add,String remove)throws Exception{
+        JSONObject o=new JSONObject();if(!add.isEmpty())o.put("addLabelIds",new JSONArray().put(add));if(!remove.isEmpty())o.put("removeLabelIds",new JSONArray().put(remove));
+        JSONObject result=request("POST","threads/"+enc(id)+"/modify?fields="+enc("id,historyId,messages(id,labelIds)"),o);
+        invalidate(id);return result;
     }
-    void trash(String id,boolean restore)throws Exception{request("POST","threads/"+enc(id)+(restore?"/untrash":"/trash"),new JSONObject());}
+    // Apply confirmed Gmail labels to a copy, preserving the body and headers.
+    // Never claim a new history ID if the response reveals newly added messages.
+    static JSONObject withLabels(JSONObject old,JSONObject update)throws Exception{
+        JSONObject copy=new JSONObject(old.toString());JSONArray before=messages(copy),after=messages(update);Map<String,JSONArray> labels=new HashMap<>();
+        for(int i=0;i<after.length();i++){JSONObject m=after.optJSONObject(i);if(m!=null&&!m.optString("id").isEmpty()){JSONArray ids=m.optJSONArray("labelIds");labels.put(m.optString("id"),ids==null?new JSONArray():ids);}}
+        boolean exact=before.length()==after.length();
+        for(int i=0;i<before.length();i++){JSONObject m=before.optJSONObject(i);JSONArray ids=m==null?null:labels.get(m.optString("id"));if(ids!=null)m.put("labelIds",ids);else exact=false;}
+        if(exact&&!update.optString("historyId").isEmpty())copy.put("historyId",update.optString("historyId"));
+        else copy.remove("historyId");
+        return copy;
+    }
+    void trash(String id,boolean restore)throws Exception{request("POST","threads/"+enc(id)+(restore?"/untrash":"/trash"),new JSONObject());invalidate(id);}
     JSONObject send(String raw,String threadId)throws Exception{
-        JSONObject o=new JSONObject().put("raw",raw);if(!threadId.isEmpty())o.put("threadId",threadId);return request("POST","messages/send",o);
+        JSONObject o=new JSONObject().put("raw",raw);if(!threadId.isEmpty())o.put("threadId",threadId);JSONObject result=request("POST","messages/send",o);if(!threadId.isEmpty())invalidate(threadId);return result;
     }
     static JSONArray messages(JSONObject thread){JSONArray a=thread.optJSONArray("messages");return a==null?new JSONArray():a;}
     static JSONObject last(JSONObject thread){JSONArray a=messages(thread);JSONObject x=a.optJSONObject(a.length()-1);return x==null?new JSONObject():x;}
