@@ -2,7 +2,9 @@
 
 Native Android Gmail client for personal use. Android 10+. No ads, tracking, external mail relay, or server-side storage. All Gmail requests use the official Gmail API directly from the phone. The app requests only gmail.modify (not permanent-delete access). Google Play Services manages consent; access tokens are held in memory. No passwords, mail content or user tokens are included in this repository. App backup is disabled.
 
-## Version 0.1.13
+## Version 0.1.14
+
+- Full-screen monochrome compose and reply with a persistent Send header, clean fields, expandable Cc/Bcc and discard confirmation. Icon-led folder drawer and anchored reader menu.
 
 - Compact monochrome inbox header with folder menu and rounded search field; account and manual refresh remain accessible in the menu. Pull to refresh, with a centred inbox-empty state only after successful retrieval (separate loading, failure and search states).
 

@@ -42,7 +42,7 @@ public final class MainActivity extends Activity {
     View threadBody,retiredBody; WebView mailWeb,retiredWeb; MailDocument activeDocument,retiredDocument; FrameLayout readerFrame; TextView readerStatus; ImageButton threadMore; ProgressBar readerProgress; boolean renderPending;
     volatile GmailApi api; InboxSnapshot snapshot; String email="",label="INBOX",query="",next="",opened="",resumeThread="";
     String listError=""; boolean loading,listLoading,pageKnown,authenticating,composeOpen; volatile boolean destroyed; int epoch,listEpoch,scrollIndex,scrollOffset;
-    JSONObject selected; String saveMsg; JSONObject savePart;
+    Dialog composeDialog; JSONObject selected; String saveMsg; JSONObject savePart;
     int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     TextView text(String v,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(v);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(Typeface.DEFAULT,Typeface.BOLD);return t;}
     LinearLayout col(){LinearLayout c=new LinearLayout(this);c.setOrientation(LinearLayout.VERTICAL);return c;}
@@ -133,7 +133,7 @@ public final class MainActivity extends Activity {
     String folder(){switch(label){case "INBOX":return "Inbox";case "SENT":return "Sent";case "STARRED":return "Starred";case "TRASH":return "Trash";default:return "All mail";}}
     void showInbox(){
         opened="";selected=null;mutationBusy=false;base();
-        head=row();pad(head,8,2);addIcon(head,R.drawable.ic_menu,"Folders and account",this::folders);
+        root.setFocusableInTouchMode(true);root.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);root.requestFocus();head=row();pad(head,8,2);addIcon(head,R.drawable.ic_menu,"Folders and account",this::folders);
         TextView title=text(query.isEmpty()?folder():"Search",25,FG,true);title.setMaxLines(1);title.setEllipsize(TextUtils.TruncateAt.END);weighted(head,title);
         addIcon(head,R.drawable.ic_compose,"Compose",()->compose(null));root.addView(head);
         LinearLayout sr=row();GradientDrawable fieldBg=new GradientDrawable();fieldBg.setColor(0xffeeeeee);fieldBg.setCornerRadius(dp(14));sr.setBackground(fieldBg);sr.setPadding(dp(12),0,dp(2),0);
@@ -165,10 +165,29 @@ public final class MainActivity extends Activity {
     }
     void rememberPosition(){if(inboxList!=null){scrollIndex=inboxList.getFirstVisiblePosition();View first=inboxList.getChildAt(0);scrollOffset=first==null?0:first.getTop();}}
     void doSearch(){query=search.getText().toString().trim();label="";((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);resetList();showInbox();load(false);}
+    GradientDrawable rounded(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
+    void hideKeyboard(View v){if(v!=null)((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(v.getWindowToken(),0);}
+    View menuRow(int res,String title,boolean active,Runnable action){
+        LinearLayout item=row();item.setMinimumHeight(dp(48));item.setPadding(dp(14),dp(4),dp(12),dp(4));
+        item.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22000000),rounded(active?0xffe9e9e9:Color.TRANSPARENT,10),rounded(Color.WHITE,10)));
+        ImageView symbol=new ImageView(this);symbol.setImageResource(res);symbol.setImageTintList(ColorStateList.valueOf(FG));symbol.setScaleType(ImageView.ScaleType.CENTER_INSIDE);symbol.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        item.addView(symbol,new LinearLayout.LayoutParams(dp(22),dp(22)));TextView name=text(title,15,FG,active);name.setPadding(dp(15),0,0,0);weighted(item,name);
+        item.setContentDescription(title+(active?", selected":""));item.setFocusable(true);item.setOnClickListener(v->action.run());return item;
+    }
+    void menuSection(LinearLayout content,String name){TextView heading=text(name,11,MUTED,true);heading.setPadding(dp(14),dp(14),dp(8),dp(5));content.addView(heading);}
     void folders(){
-        String[] names={"Inbox","Starred","Sent","All mail","Trash","Refresh","Reconnect Gmail","Disconnect and clear local session"};
-        String[] ids={"INBOX","STARRED","SENT","","TRASH"};
-        new AlertDialog.Builder(this).setTitle(email.isEmpty()?"Mail":email).setItems(names,(d,i)->{if(i<ids.length){if(label.equals(ids[i])&&query.isEmpty())return;label=ids[i];query="";resetList();showInbox();load(false);}else if(i==5){refreshInbox();}else if(i==6){reconnect();}else{new AlertDialog.Builder(this).setMessage("Disconnect Mail? Your Gmail messages will remain in Google.").setPositiveButton("Disconnect",(x,y)->{epoch++;api=null;fastRemovals.reset();reconcileRemovals=false;resetList();selected=null;email="";loading=false;snapshot.clear();resumeThread="";getPreferences(MODE_PRIVATE).edit().clear().apply();connectScreen("");}).setNegativeButton("Cancel",null).show();}}).show();
+        hideKeyboard(search);if(search!=null)search.clearFocus();
+        Dialog drawer=new Dialog(this);drawer.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout content=col();content.setPadding(dp(12),dp(14),dp(12),dp(14));content.setBackgroundColor(BG);
+        LinearLayout header=row();TextView title=text("Mail",25,FG,true);title.setPadding(dp(12),0,0,0);weighted(header,title);addIcon(header,R.drawable.ic_x,"Close menu",drawer::dismiss);content.addView(header);
+        TextView account=text(email,13,MUTED,false);account.setMaxLines(2);account.setEllipsize(TextUtils.TruncateAt.END);account.setPadding(dp(12),dp(3),dp(12),dp(16));content.addView(account);line(content);
+        menuSection(content,"FOLDERS");String[] names={"Inbox","Starred","Sent","All mail","Trash"};String[] ids={"INBOX","STARRED","SENT","","TRASH"};int[] icons={R.drawable.ic_inbox,R.drawable.ic_star,R.drawable.ic_send,R.drawable.ic_mail_stack,R.drawable.ic_trash};
+        for(int i=0;i<ids.length;i++){final String target=ids[i];content.addView(menuRow(icons[i],names[i],label.equals(target)&&query.isEmpty(),()->{drawer.dismiss();if(label.equals(target)&&query.isEmpty())return;label=target;query="";resetList();showInbox();load(false);}));}
+        menuSection(content,"ACCOUNT");content.addView(menuRow(R.drawable.ic_refresh,"Refresh",false,()->{drawer.dismiss();refreshInbox();}));
+        content.addView(menuRow(R.drawable.ic_link,"Reconnect Gmail",false,()->{drawer.dismiss();reconnect();}));
+        content.addView(menuRow(R.drawable.ic_logout,"Disconnect",false,()->{drawer.dismiss();new AlertDialog.Builder(this).setMessage("Disconnect Mail and clear the local session? Your Gmail messages will remain in Google.").setPositiveButton("Disconnect",(x,y)->{epoch++;api=null;fastRemovals.reset();reconcileRemovals=false;resetList();selected=null;email="";loading=false;snapshot.clear();resumeThread="";getPreferences(MODE_PRIVATE).edit().clear().apply();connectScreen("");}).setNegativeButton("Cancel",null).show();}));
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);scroll.addView(content);drawer.setContentView(scroll);drawer.setCanceledOnTouchOutside(true);drawer.show();
+        Window w=drawer.getWindow();if(w!=null){w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(BG));w.setGravity(Gravity.START|Gravity.TOP);w.setLayout(Math.min(dp(320),Math.round(getResources().getDisplayMetrics().widthPixels*.86f)),WindowManager.LayoutParams.MATCH_PARENT);w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);w.setDimAmount(.30f);}
     }
     void reconnect(){
         if(authenticating||destroyed)return;
@@ -398,7 +417,19 @@ public final class MainActivity extends Activity {
             List<JSONObject> attachments=new ArrayList<>();GmailApi.attachments(m.optJSONObject("payload"),attachments);for(JSONObject a:attachments){String name=a.optString("filename","Attachment");section.addView(button("Save "+name,()->saveAttachment(m.optString("id"),a)));}content.addView(section);line(content);}
         return s;
     }
-    void threadActions(JSONObject t){if(loading||previewVisible||!opened.equals(t.optString("id")))return;boolean starred=GmailApi.label(t,"STARRED");String[] a={starred?"Remove star":"Star","Mark unread","Archive",label.equals("TRASH")?"Restore":"Move to Trash","Reload images"};new AlertDialog.Builder(this).setItems(a,(d,i)->{if(i==0)mutate(t,starred?"":"STARRED",starred?"STARRED":"",false,false);if(i==1)mutate(t,"UNREAD","",false,false);if(i==2)mutate(t,"","INBOX",false,false);if(i==3)mutate(t,"","",true,label.equals("TRASH"));if(i==4)open(t.optString("id"));}).show();}
+    void threadActions(JSONObject t){
+        if(loading||previewVisible||!opened.equals(t.optString("id"))||threadMore==null)return;
+        boolean starred=GmailApi.label(t,"STARRED");boolean trash=label.equals("TRASH");
+        LinearLayout options=col();options.setPadding(dp(6),dp(6),dp(6),dp(6));options.setBackground(rounded(Color.WHITE,14));
+        PopupWindow popup=new PopupWindow(options,Math.min(dp(260),getResources().getDisplayMetrics().widthPixels-dp(24)),-2,true);
+        popup.setBackgroundDrawable(rounded(Color.WHITE,14));popup.setElevation(dp(8));popup.setOutsideTouchable(true);
+        options.addView(menuRow(R.drawable.ic_star,starred?"Remove star":"Star",false,()->{popup.dismiss();mutate(t,starred?"":"STARRED",starred?"STARRED":"",false,false);}));
+        options.addView(menuRow(R.drawable.ic_mail_stack,"Mark unread",false,()->{popup.dismiss();mutate(t,"UNREAD","",false,false);}));
+        options.addView(menuRow(R.drawable.ic_archive,"Archive",false,()->{popup.dismiss();mutate(t,"","INBOX",false,false);}));
+        options.addView(menuRow(trash?R.drawable.ic_restore:R.drawable.ic_trash,trash?"Restore":"Move to Trash",false,()->{popup.dismiss();mutate(t,"","",true,trash);}));
+        options.addView(menuRow(R.drawable.ic_refresh,"Reload images",false,()->{popup.dismiss();open(t.optString("id"));}));
+        popup.showAsDropDown(threadMore,0,dp(4),Gravity.END);
+    }
     static List<String> threadIds(List<JSONObject> threads){
         List<String> ids=new ArrayList<>();for(JSONObject item:threads)ids.add(item.optString("id"));return ids;
     }
@@ -505,17 +536,52 @@ public final class MainActivity extends Activity {
         });}});
     }
     void saveAttachment(String id,JSONObject p){if(loading)return;saveMsg=id;savePart=p;String mime=p.optString("mimeType","application/octet-stream");Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE,p.optString("filename","attachment"));try{startActivityForResult(i,SAVE);}catch(Exception e){toast("No file picker available");}}
-    EditText field(LinearLayout c,String hint,String value,boolean multi){EditText e=new EditText(this);e.setHint(hint);e.setText(value);e.setTextSize(16);e.setSingleLine(!multi);e.setInputType(multi?android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE:android.text.InputType.TYPE_CLASS_TEXT);if(multi){e.setMinLines(5);e.setGravity(Gravity.TOP);}c.addView(e,new LinearLayout.LayoutParams(-1,-2));return e;}
+    EditText composeField(String hint,String value,boolean multi,boolean address){
+        EditText e=new EditText(this);e.setTextSize(16);e.setTextColor(FG);e.setHintTextColor(MUTED);e.setHint(hint);e.setText(value);e.setBackground(null);e.setPadding(0,dp(10),0,dp(10));e.setGravity(Gravity.TOP|Gravity.START);
+        e.setInputType(android.text.InputType.TYPE_CLASS_TEXT|(multi?android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE|android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES:address?android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS:android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
+        if(multi){e.setMinHeight(dp(180));e.setHorizontallyScrolling(false);e.setImeOptions(EditorInfo.IME_FLAG_NO_ENTER_ACTION);}else{e.setSingleLine(true);e.setMinHeight(dp(48));e.setImeOptions(EditorInfo.IME_ACTION_NEXT);}
+        return e;
+    }
+    LinearLayout composeRow(LinearLayout parent,String caption,EditText field){
+        LinearLayout r=row();r.setPadding(dp(18),0,dp(18),0);
+        TextView name=text(caption,14,MUTED,false);name.setLabelFor(field.getId());r.addView(name,new LinearLayout.LayoutParams(dp(64),-2));r.addView(field,new LinearLayout.LayoutParams(0,-2,1));parent.addView(r);return r;
+    }
     void compose(JSONObject thread){
         if(api==null||composeOpen||loading||(thread!=null&&previewVisible))return;composeOpen=true;JSONObject m=thread==null?null:GmailApi.last(thread);String to="",sub="",mid="",refs="",threadId="";
         if(m!=null){String sender=GmailApi.head(m,"Reply-To");if(sender.isEmpty())sender=GmailApi.head(m,"From");try{to=MailMime.address(sender);if(to.equalsIgnoreCase(email))to=MailMime.recipients(GmailApi.head(m,"To"));}catch(IllegalArgumentException ignored){to="";}sub=GmailApi.head(m,"Subject");if(!sub.toLowerCase(Locale.ROOT).startsWith("re:"))sub="Re: "+sub;mid=GmailApi.head(m,"Message-ID");refs=GmailApi.head(m,"References");threadId=thread.optString("id");}
-        final String messageId=mid,reference=(refs+" "+mid).trim(),tid=threadId;LinearLayout c=col();pad(c,18,6);ScrollView sv=new ScrollView(this);sv.addView(c);
-        EditText recipient=field(c,"To (comma-separated)",to,false),cc=field(c,"Cc", "",false),bcc=field(c,"Bcc","",false),subject=field(c,"Subject",sub,false),message=field(c,"Message","",true);
-        TextView notice=text("",13,MUTED,false);c.addView(notice);AlertDialog dialog=new AlertDialog.Builder(this).setTitle(thread==null?"New message":"Reply").setView(sv).setPositiveButton("Send",null).setNegativeButton("Cancel",null).create();
-        dialog.setOnDismissListener(x->composeOpen=false);
-        dialog.setOnShowListener(x->{Button send=dialog.getButton(AlertDialog.BUTTON_POSITIVE);send.setOnClickListener(v->{String raw;try{raw=MailMime.message(email,recipient.getText().toString(),cc.getText().toString(),bcc.getText().toString(),subject.getText().toString(),message.getText().toString(),messageId,reference);}catch(IllegalArgumentException e){notice.setText(e.getMessage());return;}GmailApi client=api;if(client==null){notice.setText("Reconnect Gmail first");return;}send.setEnabled(false);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);dialog.setCancelable(false);notice.setText("Sending…");io.execute(()->{try{client.send(raw,tid);runOnUiThread(()->{if(destroyed)return;dialog.dismiss();toast("Sent");if(opened.isEmpty())load(false);else open(opened);});}catch(Exception e){runOnUiThread(()->{if(destroyed)return;notice.setText(problem(e)+" If unsure, check Sent before retrying.");send.setEnabled(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);dialog.setCancelable(true);});}});});});dialog.show();
+        final String initialTo=to,initialSubject=sub,messageId=mid,reference=(refs+" "+mid).trim(),tid=threadId;
+        final boolean[] sending={false};final Runnable[] closeAction={null};
+        Dialog dialog=new Dialog(this,R.style.ComposeTheme){@Override public void onBackPressed(){if(!sending[0]&&closeAction[0]!=null)closeAction[0].run();}};
+        composeDialog=dialog;dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout page=col();page.setBackgroundColor(BG);page.setFocusableInTouchMode(true);
+        LinearLayout bar=row();pad(bar,8,4);ImageButton close=icon(R.drawable.ic_x,"Close message",()->{if(closeAction[0]!=null)closeAction[0].run();});bar.addView(close,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        TextView title=text(thread==null?"New message":"Reply",22,FG,true);title.setMaxLines(1);title.setEllipsize(TextUtils.TruncateAt.END);weighted(bar,title);
+        Button send=new Button(this);send.setText("Send");send.setTextSize(15);send.setTextColor(Color.WHITE);send.setTypeface(Typeface.DEFAULT,Typeface.BOLD);send.setAllCaps(false);send.setMinWidth(0);send.setMinimumWidth(0);send.setMinHeight(0);send.setMinimumHeight(0);send.setGravity(Gravity.CENTER);send.setPadding(dp(18),0,dp(18),0);send.setContentDescription("Send message");send.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44ffffff),rounded(FG,22),rounded(Color.WHITE,22)));bar.addView(send,new LinearLayout.LayoutParams(-2,dp(44)));send.setFocusable(true);page.addView(bar);line(page);
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);LinearLayout form=col();form.setPadding(0,dp(4),0,0);scroll.addView(form);page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        EditText recipient=composeField("Email address",to,false,true),cc=composeField("Cc","",false,true),bcc=composeField("Bcc","",false,true),subject=composeField("Subject",sub,false,false),message=composeField("Write your message…","",true,false);
+        for(EditText e:new EditText[]{recipient,cc,bcc,subject,message})e.setId(View.generateViewId());
+        LinearLayout toRow=composeRow(form,"To",recipient);TextView reveal=text("Cc/Bcc",12,MUTED,true);reveal.setGravity(Gravity.CENTER);reveal.setPadding(dp(8),0,dp(2),0);reveal.setMinHeight(dp(48));reveal.setContentDescription("Show Cc and Bcc");reveal.setFocusable(true);toRow.addView(reveal);line(form);
+        LinearLayout extra=col();composeRow(extra,"Cc",cc);line(extra);composeRow(extra,"Bcc",bcc);line(extra);extra.setVisibility(View.GONE);form.addView(extra);
+        reveal.setOnClickListener(v->{extra.setVisibility(View.VISIBLE);reveal.setVisibility(View.GONE);});
+        composeRow(form,"Subject",subject);line(form);
+        message.setPadding(dp(18),dp(16),dp(18),dp(18));form.addView(message,new LinearLayout.LayoutParams(-1,0,1));
+        TextView notice=text("",13,MUTED,false);notice.setPadding(dp(18),dp(8),dp(18),dp(12));notice.setVisibility(View.GONE);notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);page.addView(notice);
+        Runnable discard=()->{hideKeyboard(page);dialog.dismiss();};
+        closeAction[0]=()->{if(sending[0])return;if(!initialTo.equals(recipient.getText().toString())||!initialSubject.equals(subject.getText().toString())||cc.length()>0||bcc.length()>0||message.length()>0)new AlertDialog.Builder(this).setTitle("Discard message?").setMessage("Your unsent changes will be lost.").setPositiveButton("Discard",(d,w)->discard.run()).setNegativeButton("Keep writing",null).show();else discard.run();};
+        dialog.setContentView(page);dialog.setCanceledOnTouchOutside(false);dialog.setOnDismissListener(x->{composeOpen=false;composeDialog=null;});
+        send.setOnClickListener(v->{
+            if(sending[0])return;String raw;
+            try{raw=MailMime.message(email,recipient.getText().toString(),cc.getText().toString(),bcc.getText().toString(),subject.getText().toString(),message.getText().toString(),messageId,reference);}catch(IllegalArgumentException e){notice.setText(e.getMessage());notice.setVisibility(View.VISIBLE);return;}
+            GmailApi client=api;if(client==null){notice.setText("Reconnect Gmail first");notice.setVisibility(View.VISIBLE);return;}
+            sending[0]=true;hideKeyboard(page);send.setEnabled(false);send.setAlpha(.5f);close.setEnabled(false);dialog.setCancelable(false);for(EditText e:new EditText[]{recipient,cc,bcc,subject,message})e.setEnabled(false);reveal.setEnabled(false);notice.setText("Sending…");notice.setVisibility(View.VISIBLE);
+            io.execute(()->{try{client.send(raw,tid);runOnUiThread(()->{if(destroyed)return;dialog.dismiss();toast("Sent");if(opened.isEmpty())load(false);else open(opened);});}catch(Exception e){runOnUiThread(()->{if(destroyed)return;sending[0]=false;notice.setText(problem(e)+" If unsure, check Sent before retrying.");send.setEnabled(true);send.setAlpha(1f);close.setEnabled(true);dialog.setCancelable(true);for(EditText input:new EditText[]{recipient,cc,bcc,subject,message})input.setEnabled(true);reveal.setEnabled(true);});}});
+        });
+        dialog.show();Window w=dialog.getWindow();if(w!=null){w.setLayout(-1,-1);w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+            if(Build.VERSION.SDK_INT>=35){w.setDecorFitsSystemWindows(false);page.setOnApplyWindowInsetsListener((view,insets)->{android.graphics.Insets safe=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout()|WindowInsets.Type.ime());view.setPadding(safe.left,safe.top,safe.right,safe.bottom);return insets;});page.requestApplyInsets();}
+        }
+        page.requestFocus();
     }
     void back(){if(!opened.isEmpty()){epoch++;if(openTask!=null)openTask.cancel(true);loading=false;mutationBusy=false;showInbox();animateIn(inboxList,-8);if((rows.isEmpty()||!pageKnown)&&!listLoading)load(false);}else super.onBackPressed();}
     @Override public void onBackPressed(){back();}
-    @Override protected void onDestroy(){destroyed=true;handler.removeCallbacksAndMessages(null);disposeMailWeb();for(WebView web:new ArrayList<>(deferredWebs))destroyDeferred(web);if(listTask!=null)listTask.cancel(true);if(openTask!=null)openTask.cancel(true);listIo.shutdownNow();reader.shutdownNow();prefetchIo.shutdownNow();archiveIo.shutdown();io.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){destroyed=true;if(composeDialog!=null)composeDialog.dismiss();handler.removeCallbacksAndMessages(null);disposeMailWeb();for(WebView web:new ArrayList<>(deferredWebs))destroyDeferred(web);if(listTask!=null)listTask.cancel(true);if(openTask!=null)openTask.cancel(true);listIo.shutdownNow();reader.shutdownNow();prefetchIo.shutdownNow();archiveIo.shutdown();io.shutdownNow();super.onDestroy();}
 }

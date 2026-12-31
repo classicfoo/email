@@ -2,4 +2,10 @@
  <item name="android:fontFamily">sans</item><item name="android:colorAccent">#171717</item>
  <item name="android:windowBackground">#FAFAFA</item><item name="android:windowLightStatusBar">true</item><item name="android:windowLightNavigationBar">true</item>
  <item name="android:statusBarColor">#FAFAFA</item><item name="android:navigationBarColor">#FAFAFA</item>
+</style>
+<style name="ComposeTheme" parent="AppTheme">
+ <item name="android:windowIsFloating">false</item>
+ <item name="android:windowNoTitle">true</item>
+ <item name="android:backgroundDimEnabled">false</item>
+ <item name="android:windowSoftInputMode">adjustResize|stateAlwaysHidden</item>
 </style></resources>
