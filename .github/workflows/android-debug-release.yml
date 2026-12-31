@@ -66,10 +66,11 @@ jobs:
       - name: Verify email MIME encoding and recipient validation
         run: |
           mkdir -p "$RUNNER_TEMP/mail-tests"
-          javac -d "$RUNNER_TEMP/mail-tests" app/src/main/java/com/classicfoo/email/MailMime.java tests/MailMimeTest.java app/src/main/java/com/classicfoo/email/HistoryCache.java tests/HistoryCacheTest.java app/src/main/java/com/classicfoo/email/TokenRecovery.java tests/TokenRecoveryTest.java
+          javac -d "$RUNNER_TEMP/mail-tests" app/src/main/java/com/classicfoo/email/MailMime.java tests/MailMimeTest.java app/src/main/java/com/classicfoo/email/HistoryCache.java tests/HistoryCacheTest.java app/src/main/java/com/classicfoo/email/TokenRecovery.java tests/TokenRecoveryTest.java app/src/main/java/com/classicfoo/email/ConversationOrder.java tests/ConversationOrderTest.java
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.MailMimeTest
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.HistoryCacheTest
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.TokenRecoveryTest
+          java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.ConversationOrderTest
 
       - name: Build debug APK
         run: ./gradlew --no-daemon -Dorg.gradle.jvmargs='-Xmx1024m -XX:MaxMetaspaceSize=384m' :app:assembleDebug

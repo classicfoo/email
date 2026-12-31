@@ -215,21 +215,80 @@ public final class MainActivity extends Activity {
         LinearLayout tools=row();pad(tools,8,4);tools.addView(button("Reply",()->compose(t)),new LinearLayout.LayoutParams(0,-2,1));tools.addView(button("Archive",()->mutate(t,"","INBOX",false,false)),new LinearLayout.LayoutParams(0,-2,1));tools.addView(button(label.equals("TRASH")?"Restore":"Trash",()->mutate(t,"","",true,label.equals("TRASH"))),new LinearLayout.LayoutParams(0,-2,1));root.addView(tools);
     }
     void threadActions(JSONObject t){boolean starred=GmailApi.label(t,"STARRED");String[] a={starred?"Remove star":"Star","Mark unread","Archive",label.equals("TRASH")?"Restore":"Move to Trash"};new AlertDialog.Builder(this).setItems(a,(d,i)->{if(i==0)mutate(t,starred?"":"STARRED",starred?"STARRED":"",false,false);if(i==1)mutate(t,"UNREAD","",false,false);if(i==2)mutate(t,"","INBOX",false,false);if(i==3)mutate(t,"","",true,label.equals("TRASH"));}).show();}
+    static List<String> threadIds(List<JSONObject> threads){
+        List<String> ids=new ArrayList<>();for(JSONObject item:threads)ids.add(item.optString("id"));return ids;
+    }
     void mutate(JSONObject t,String add,String remove,boolean trash,boolean restore){
-        if(api==null||loading)return;loading=true;banner("Updating Gmail…");GmailApi c=api;String id=t.optString("id");int gen=epoch;
+        String id=t.optString("id");
+        if(api==null||loading||!id.equals(opened))return;
+        loading=true;banner("Updating Gmail…");GmailApi c=api;int gen=epoch;
+        final String actionLabel=label,actionQuery=query;
+        final boolean advance=(trash&&!restore)||remove.equals("INBOX");
         io.execute(()->{try{JSONObject update=null;if(trash)c.trash(id,restore);else update=c.modify(id,add,remove);final JSONObject labels=update;
             runOnUiThread(()->{if(destroyed||api!=c)return;
-                if(trash||(label.equals("INBOX")&&remove.equals("INBOX"))||(label.equals("STARRED")&&remove.equals("STARRED")))rows.removeIf(x->id.equals(x.optString("id")));
-                else if(labels!=null)applyLabelsToRows(id,labels);
-                if(gen==epoch){loading=false;showInbox();}
-                if(opened.isEmpty())load(false);
+                boolean sameList=label.equals(actionLabel)&&query.equals(actionQuery);
+                boolean stillHere=gen==epoch&&id.equals(opened)&&sameList;
+                List<String> before=threadIds(rows);
+                String successor=stillHere&&advance?ConversationOrder.nextAfter(before,id):"";
+                boolean wasLoading=listLoading;
+                if(sameList){
+                    // Discard any pre-mutation refresh, which could reinsert a processed row.
+                    if(advance&&listLoading){listEpoch++;if(listTask!=null)listTask.cancel(true);listLoading=false;}
+                    if(trash||(label.equals("INBOX")&&remove.equals("INBOX"))||(label.equals("STARRED")&&remove.equals("STARRED")))rows.removeIf(x->id.equals(x.optString("id")));
+                    else if(labels!=null)applyLabelsToRows(id,labels);
+                    renderRows();
+                }
+                if(advance){
+                    // Serialize with pending snapshot writes so a cached inbox cannot resurrect the old row.
+                    final boolean inbox=sameList&&label.equals("INBOX")&&query.isEmpty();
+                    final List<JSONObject> preview=inbox?new ArrayList<>(rows):Collections.emptyList();
+                    final String account=email;
+                    listIo.execute(()->{synchronized(snapshot){if(!destroyed&&api==c){if(inbox)snapshot.save(account,preview);else snapshot.clear();}}});
+                }
+                if(stillHere){
+                    loading=false;
+                    if(advance&&!successor.isEmpty()){open(successor);return;}
+                    if(advance&&before.contains(id)&&(!next.isEmpty()||wasLoading)){
+                        advancePage(c,new HashSet<>(before),id);return;
+                    }
+                    showInbox();
+                }
+                if(opened.isEmpty()&&(!advance||rows.isEmpty()||wasLoading))load(false);
             });
         }catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){loading=false;banner(problem(e));}});}});
+    }
+    void advancePage(GmailApi c,Set<String> seen,String processed){
+        // At a page boundary, keep the reader visible and retrieve the following page only.
+        int gen=++epoch,listGen=++listEpoch;String l=label,q=query,p=next;
+        if(listTask!=null)listTask.cancel(true);listLoading=true;selected=null;
+        base();LinearLayout bar=row();addIcon(bar,R.drawable.ic_back,"Back to inbox",this::back);weighted(bar,text("Conversation",19,FG,true));root.addView(bar);
+        status=text("Loading next conversation…",15,MUTED,false);pad(status,16,12);root.addView(status);
+        listTask=listIo.submit(()->{try{
+            String token=p;List<JSONObject> incoming=new ArrayList<>();String candidate="";
+            // A warm/partial list may not have its page token yet. Skip rows already seen.
+            for(int attempt=0;attempt<5;attempt++){
+                GmailApi.Page page=c.list(l,q,token,null);incoming.addAll(page.threads);
+                candidate=ConversationOrder.firstUnseen(threadIds(page.threads),seen);
+                String following=page.next;if(!candidate.isEmpty()||following.isEmpty()||following.equals(token)){token=following;break;}token=following;
+            }
+            final String chosen=candidate,following=token;
+            runOnUiThread(()->{if(destroyed||api!=c||listGen!=listEpoch)return;
+                listLoading=false;
+                // The prior mutation is confirmed; don't bring its row back from a stale page.
+                incoming.removeIf(x->processed.equals(x.optString("id")));
+                mergePage(incoming,true);next=following;
+                if(gen==epoch){if(!chosen.isEmpty())open(chosen);else showInbox();}
+                else if(opened.isEmpty()){banner(rows.size()+" loaded");renderRows();}
+            });
+        }catch(Exception e){runOnUiThread(()->{if(destroyed||api!=c||listGen!=listEpoch)return;listLoading=false;
+            if(gen==epoch){showInbox();banner("Updated. Couldn't load the next conversation; refresh to continue.");}
+            else if(opened.isEmpty()){banner(problem(e));renderRows();}
+        });}});
     }
     void saveAttachment(String id,JSONObject p){saveMsg=id;savePart=p;String mime=p.optString("mimeType","application/octet-stream");Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE,p.optString("filename","attachment"));try{startActivityForResult(i,SAVE);}catch(Exception e){toast("No file picker available");}}
     EditText field(LinearLayout c,String hint,String value,boolean multi){EditText e=new EditText(this);e.setHint(hint);e.setText(value);e.setTextSize(16);e.setSingleLine(!multi);e.setInputType(multi?android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE:android.text.InputType.TYPE_CLASS_TEXT);if(multi){e.setMinLines(5);e.setGravity(Gravity.TOP);}c.addView(e,new LinearLayout.LayoutParams(-1,-2));return e;}
     void compose(JSONObject thread){
-        if(api==null||composeOpen)return;composeOpen=true;JSONObject m=thread==null?null:GmailApi.last(thread);String to="",sub="",mid="",refs="",threadId="";
+        if(api==null||composeOpen||loading)return;composeOpen=true;JSONObject m=thread==null?null:GmailApi.last(thread);String to="",sub="",mid="",refs="",threadId="";
         if(m!=null){String sender=GmailApi.head(m,"Reply-To");if(sender.isEmpty())sender=GmailApi.head(m,"From");try{to=MailMime.address(sender);if(to.equalsIgnoreCase(email))to=MailMime.recipients(GmailApi.head(m,"To"));}catch(IllegalArgumentException ignored){to="";}sub=GmailApi.head(m,"Subject");if(!sub.toLowerCase(Locale.ROOT).startsWith("re:"))sub="Re: "+sub;mid=GmailApi.head(m,"Message-ID");refs=GmailApi.head(m,"References");threadId=thread.optString("id");}
         final String messageId=mid,reference=(refs+" "+mid).trim(),tid=threadId;LinearLayout c=col();pad(c,18,6);ScrollView sv=new ScrollView(this);sv.addView(c);
         EditText recipient=field(c,"To (comma-separated)",to,false),cc=field(c,"Cc", "",false),bcc=field(c,"Bcc","",false),subject=field(c,"Subject",sub,false),message=field(c,"Message","",true);
