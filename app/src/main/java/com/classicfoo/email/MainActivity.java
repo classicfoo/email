@@ -32,7 +32,7 @@ public final class MainActivity extends Activity {
     final Handler handler=new Handler(Looper.getMainLooper());
     LinearLayout root,head; TextView status,empty; ListView inboxList; RowsAdapter adapter; EditText search;
     volatile GmailApi api; InboxSnapshot snapshot; String email="",label="INBOX",query="",next="",opened="",resumeThread="";
-    boolean loading,listLoading,authenticating,composeOpen; volatile boolean destroyed; int epoch,listEpoch,scrollIndex,scrollOffset;
+    boolean loading,listLoading,pageKnown,authenticating,composeOpen; volatile boolean destroyed; int epoch,listEpoch,scrollIndex,scrollOffset;
     JSONObject selected; String saveMsg; JSONObject savePart;
     int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     TextView text(String v,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(v);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(Typeface.DEFAULT,Typeface.BOLD);return t;}
@@ -79,7 +79,7 @@ public final class MainActivity extends Activity {
             client.session.setRenew(new GoogleTokenRenewal(this,addr,SCOPE));
             List<JSONObject> cached=snapshot.load(addr);client.seedMetadata(cached);
             runOnUiThread(()->{if(destroyed)return;authenticating=false;api=client;email=addr;getPreferences(MODE_PRIVATE).edit().putString("account",addr).apply();
-                rows.clear();next="";scrollIndex=scrollOffset=0;opened="";selected=null;
+                rows.clear();next="";pageKnown=false;scrollIndex=scrollOffset=0;opened="";selected=null;
                 label="INBOX";query="";rows.addAll(cached);showInbox();load(false);
                 String resume=resumeThread;resumeThread="";if(!resume.isEmpty())open(resume);
             });
@@ -110,7 +110,7 @@ public final class MainActivity extends Activity {
         banner(listLoading?"Refreshing…":rows.size()+" loaded");
     }
     void resetList(){
-        listEpoch++;if(listTask!=null)listTask.cancel(true);listLoading=false;rows.clear();next="";scrollIndex=scrollOffset=0;
+        listEpoch++;if(listTask!=null)listTask.cancel(true);listLoading=false;pageKnown=false;rows.clear();next="";scrollIndex=scrollOffset=0;
     }
     void rememberPosition(){if(inboxList!=null){scrollIndex=inboxList.getFirstVisiblePosition();View first=inboxList.getChildAt(0);scrollOffset=first==null?0:first.getTop();}}
     void doSearch(){query=search.getText().toString().trim();label="";((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);resetList();showInbox();load(false);}
@@ -169,7 +169,7 @@ public final class MainActivity extends Activity {
             GmailApi.Page result=c.list(l,q,p,progressive?partial->runOnUiThread(()->{
                 if(destroyed||gen!=listEpoch||api!=c)return;mergePage(partial,false);renderRows();
             }):null);
-            runOnUiThread(()->{if(destroyed||gen!=listEpoch||api!=c)return;listLoading=false;mergePage(result.threads,append);next=result.next;if(opened.isEmpty()){banner(rows.size()+" loaded");renderRows();}
+            runOnUiThread(()->{if(destroyed||gen!=listEpoch||api!=c)return;listLoading=false;mergePage(result.threads,append);next=result.next;pageKnown=true;if(opened.isEmpty()){banner(rows.size()+" loaded");renderRows();}
                 if(!append&&l.equals("INBOX")&&q.isEmpty()){
                     // Only a confirmed first-page inbox snapshot, never search results or full bodies.
                     final String account=email;final List<JSONObject> preview=new ArrayList<>(result.threads);
@@ -248,8 +248,8 @@ public final class MainActivity extends Activity {
                 if(stillHere){
                     loading=false;
                     if(advance&&!successor.isEmpty()){open(successor);return;}
-                    if(advance&&before.contains(id)&&(!next.isEmpty()||wasLoading)){
-                        advancePage(c,new HashSet<>(before),id);return;
+                    if(advance&&before.contains(id)&&(!next.isEmpty()||!pageKnown||wasLoading)){
+                        advancePage(c,new HashSet<>(before),id,GmailApi.last(t).optLong("internalDate",0));return;
                     }
                     showInbox();
                 }
@@ -257,7 +257,7 @@ public final class MainActivity extends Activity {
             });
         }catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){loading=false;banner(problem(e));}});}});
     }
-    void advancePage(GmailApi c,Set<String> seen,String processed){
+    void advancePage(GmailApi c,Set<String> seen,String processed,long anchorMillis){
         // At a page boundary, keep the reader visible and retrieve the following page only.
         int gen=++epoch,listGen=++listEpoch;String l=label,q=query,p=next;
         if(listTask!=null)listTask.cancel(true);listLoading=true;selected=null;
@@ -267,8 +267,11 @@ public final class MainActivity extends Activity {
             String token=p;List<JSONObject> incoming=new ArrayList<>();String candidate="";
             // A warm/partial list may not have its page token yet. Skip rows already seen.
             for(int attempt=0;attempt<5;attempt++){
-                GmailApi.Page page=c.list(l,q,token,null);incoming.addAll(page.threads);
-                candidate=ConversationOrder.firstUnseen(threadIds(page.threads),seen);
+                GmailApi.Page page=c.list(l,q,token,null);
+                List<JSONObject> eligible=new ArrayList<>(page.threads);
+                if(p.isEmpty()&&anchorMillis>0)eligible.removeIf(x->GmailApi.last(x).optLong("internalDate",0)>anchorMillis);
+                incoming.addAll(eligible);
+                candidate=ConversationOrder.firstUnseen(threadIds(eligible),seen);
                 String following=page.next;if(!candidate.isEmpty()||following.isEmpty()||following.equals(token)){token=following;break;}token=following;
             }
             final String chosen=candidate,following=token;
@@ -276,7 +279,7 @@ public final class MainActivity extends Activity {
                 listLoading=false;
                 // The prior mutation is confirmed; don't bring its row back from a stale page.
                 incoming.removeIf(x->processed.equals(x.optString("id")));
-                mergePage(incoming,true);next=following;
+                mergePage(incoming,true);next=following;pageKnown=true;
                 if(gen==epoch){if(!chosen.isEmpty())open(chosen);else showInbox();}
                 else if(opened.isEmpty()){banner(rows.size()+" loaded");renderRows();}
             });
@@ -296,7 +299,7 @@ public final class MainActivity extends Activity {
         dialog.setOnDismissListener(x->composeOpen=false);
         dialog.setOnShowListener(x->{Button send=dialog.getButton(AlertDialog.BUTTON_POSITIVE);send.setOnClickListener(v->{String raw;try{raw=MailMime.message(email,recipient.getText().toString(),cc.getText().toString(),bcc.getText().toString(),subject.getText().toString(),message.getText().toString(),messageId,reference);}catch(IllegalArgumentException e){notice.setText(e.getMessage());return;}GmailApi client=api;if(client==null){notice.setText("Reconnect Gmail first");return;}send.setEnabled(false);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);dialog.setCancelable(false);notice.setText("Sending…");io.execute(()->{try{client.send(raw,tid);runOnUiThread(()->{if(destroyed)return;dialog.dismiss();toast("Sent");if(opened.isEmpty())load(false);else open(opened);});}catch(Exception e){runOnUiThread(()->{if(destroyed)return;notice.setText(problem(e)+" If unsure, check Sent before retrying.");send.setEnabled(true);dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);dialog.setCancelable(true);});}});});});dialog.show();
     }
-    void back(){if(!opened.isEmpty()){epoch++;if(openTask!=null)openTask.cancel(true);loading=false;showInbox();if(rows.isEmpty()&&!listLoading)load(false);}else super.onBackPressed();}
+    void back(){if(!opened.isEmpty()){epoch++;if(openTask!=null)openTask.cancel(true);loading=false;showInbox();if((rows.isEmpty()||!pageKnown)&&!listLoading)load(false);}else super.onBackPressed();}
     @Override public void onBackPressed(){back();}
     @Override protected void onDestroy(){destroyed=true;if(listTask!=null)listTask.cancel(true);if(openTask!=null)openTask.cancel(true);listIo.shutdownNow();reader.shutdownNow();io.shutdownNow();super.onDestroy();}
 }
