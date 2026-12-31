@@ -33,7 +33,7 @@ public final class MainActivity extends Activity {
     final List<JSONObject> rows=new ArrayList<>();
     final Handler handler=new Handler(Looper.getMainLooper());
     LinearLayout root,head,threadTools; TextView status,empty; ListView inboxList; RowsAdapter adapter; EditText search;
-    View threadBody; WebView mailWeb; MailDocument activeDocument; ImageButton threadMore; ProgressBar inboxProgress,readerProgress;
+    View threadBody,retiredBody; WebView mailWeb,retiredWeb; MailDocument activeDocument,retiredDocument; FrameLayout readerFrame; TextView readerStatus; ImageButton threadMore; ProgressBar inboxProgress,readerProgress; boolean renderPending;
     volatile GmailApi api; InboxSnapshot snapshot; String email="",label="INBOX",query="",next="",opened="",resumeThread="";
     boolean loading,listLoading,pageKnown,authenticating,composeOpen; volatile boolean destroyed; int epoch,listEpoch,scrollIndex,scrollOffset;
     JSONObject selected; String saveMsg; JSONObject savePart;
@@ -47,15 +47,21 @@ public final class MainActivity extends Activity {
     ImageButton icon(int res,String desc,Runnable run){ImageButton b=new ImageButton(this);b.setImageResource(res);b.setImageTintList(ColorStateList.valueOf(FG));b.setBackgroundColor(Color.TRANSPARENT);b.setContentDescription(desc);b.setTooltipText(desc);b.setOnClickListener(v->run.run());return b;}
     void addIcon(LinearLayout p,int res,String desc,Runnable r){p.addView(icon(res,desc,r),new LinearLayout.LayoutParams(dp(48),dp(48)));}
     void weighted(LinearLayout p,View v){p.addView(v,new LinearLayout.LayoutParams(0,-2,1));}
-    void base(){disposeMailWeb();threadBody=null;threadTools=null;threadMore=null;inboxProgress=null;readerProgress=null;root=col();root.setBackgroundColor(BG);if(Build.VERSION.SDK_INT>=35){root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets s=i.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(s.left,s.top,s.right,s.bottom);return i;});}setContentView(root);root.requestApplyInsets();}
-    void disposeMailWeb(){if(activeDocument!=null){activeDocument.closed=true;activeDocument=null;}if(mailWeb!=null){WebView old=mailWeb;mailWeb=null;try{old.stopLoading();}catch(Exception ignored){}if(old.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)old.getParent()).removeView(old);old.destroy();}}
+    void base(){disposeMailWeb();readerFrame=null;readerStatus=null;threadTools=null;threadMore=null;inboxProgress=null;readerProgress=null;root=col();root.setBackgroundColor(BG);if(Build.VERSION.SDK_INT>=35){root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets s=i.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(s.left,s.top,s.right,s.bottom);return i;});}setContentView(root);root.requestApplyInsets();}
+    void removeBody(View body,WebView web,MailDocument document){
+        if(document!=null)document.closed=true;
+        if(body!=null){body.animate().cancel();if(body.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)body.getParent()).removeView(body);}
+        if(web!=null){try{web.stopLoading();}catch(Exception ignored){}web.destroy();}
+    }
+    void disposeRetired(){View body=retiredBody;WebView web=retiredWeb;MailDocument doc=retiredDocument;retiredBody=null;retiredWeb=null;retiredDocument=null;removeBody(body,web,doc);}
+    void disposeMailWeb(){renderPending=false;View body=threadBody;WebView web=mailWeb;MailDocument doc=activeDocument;threadBody=null;mailWeb=null;activeDocument=null;removeBody(body,web,doc);disposeRetired();}
     void animateIn(View view,int offset){
         if(view==null||!ValueAnimator.areAnimatorsEnabled())return;
         view.setAlpha(0.72f);view.setTranslationX(dp(offset));
         view.animate().alpha(1f).translationX(0f).setDuration(150).setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
     }
     ProgressBar thinProgress(){ProgressBar p=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);p.setIndeterminate(true);p.setIndeterminateTintList(ColorStateList.valueOf(MUTED));return p;}
-    void banner(String value){if(status!=null)status.setText(value);}
+    void banner(String value){if(status!=null){status.setText(value);if(status==readerStatus)status.setVisibility(value.isEmpty()?View.GONE:View.VISIBLE);}}
     void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     String saved(){return getPreferences(MODE_PRIVATE).getString("account","");}
     @Override public void onCreate(Bundle b){super.onCreate(b);snapshot=new InboxSnapshot(this);connectScreen("");if(!saved().isEmpty())authorize();}
@@ -195,7 +201,7 @@ public final class MainActivity extends Activity {
         int gen=++epoch;loading=true;opened=id;selected=null;GmailApi c=api;JSONObject row=rowById(id);
         JSONObject cached=c.cachedFull(id,row==null?"":row.optString("historyId"));
         if(advancing&&threadBody!=null)showOutgoing();else showReaderLoading(row,"Loading conversation…");
-        openTask=reader.submit(()->{try{JSONObject t=cached!=null?cached:c.thread(id,true);if(cached==null)c.cacheFull(t);List<String> bodies=c.prepareBodies(t);MailDocument rendered=null;try{rendered=MailDocument.build(c,t,bodies);}catch(Exception ignored){}final MailDocument doc=rendered;runOnUiThread(()->presentThread(c,t,bodies,doc,gen));}
+        openTask=reader.submit(()->{try{JSONObject t=cached!=null?cached:c.thread(id,true);if(cached==null)c.cacheFull(t);List<String> bodies=c.prepareBodies(t);MailDocument rendered=null;try{rendered=MailDocument.build(c,t,bodies);}catch(Exception ignored){}final MailDocument doc=rendered;runOnUiThread(()->presentThread(c,t,bodies,doc,gen,advancing));}
             catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){
                 loading=false;showReaderLoading(row,problem(e));if(readerProgress!=null)readerProgress.setVisibility(View.GONE);root.addView(button("Retry",()->open(id)));
                 if(e instanceof GmailApi.ApiError&&((GmailApi.ApiError)e).code==401)root.addView(button("Reconnect Gmail",this::reconnect));
@@ -211,21 +217,18 @@ public final class MainActivity extends Activity {
         }
         status=text(message,14,MUTED,false);pad(status,16,12);root.addView(status);readerProgress=thinProgress();root.addView(readerProgress,new LinearLayout.LayoutParams(-1,dp(3)));
     }
-    void showOutgoing(){
-        // Gmail has confirmed the action. Leave the previous view as a dimmed transition,
-        // but disable its controls immediately; no animation gates the network request.
-        if(threadMore!=null)threadMore.setEnabled(false);
-        if(threadTools!=null)for(int i=0;i<threadTools.getChildCount();i++)threadTools.getChildAt(i).setEnabled(false);
-        banner("Loading next conversation…");
-        if(threadBody!=null){
-            threadBody.animate().cancel();
-            if(ValueAnimator.areAnimatorsEnabled())threadBody.animate().alpha(0.35f).translationX(-dp(12)).setDuration(120).start();
-            else threadBody.setAlpha(0.35f);
-            if(readerProgress==null){readerProgress=thinProgress();int index=root.indexOfChild(status);root.addView(readerProgress,index<0?root.getChildCount():index+1,new LinearLayout.LayoutParams(-1,dp(3)));}
-        }
+    void enableReaderActions(boolean enabled){
+        if(threadMore!=null)threadMore.setEnabled(enabled);
+        if(threadTools!=null)for(int i=0;i<threadTools.getChildCount();i++)threadTools.getChildAt(i).setEnabled(enabled);
     }
-    void presentThread(GmailApi c,JSONObject t,List<String> bodies,MailDocument doc,int gen){
-        if(destroyed||gen!=epoch||api!=c)return;loading=false;selected=t;showThread(t,bodies,doc);
+    void showOutgoing(){
+        // Do not begin the animation while the next conversation is still loading.
+        // Keep the entire old reader stationary and opaque, and show progress over it.
+        enableReaderActions(false);banner("Loading next conversation…");
+        if(readerProgress!=null)readerProgress.setVisibility(View.VISIBLE);
+    }
+    void presentThread(GmailApi c,JSONObject t,List<String> bodies,MailDocument doc,int gen,boolean advancing){
+        if(destroyed||gen!=epoch||api!=c)return;selected=t;showThread(t,bodies,doc,advancing);
         if(GmailApi.label(t,"UNREAD")){
             String id=t.optString("id");
             io.execute(()->{try{
@@ -239,22 +242,63 @@ public final class MainActivity extends Activity {
         for(int i=0;i<rows.size();i++){JSONObject t=rows.get(i);if(id.equals(t.optString("id"))&&!HistoryCache.newer(t.optString("historyId"),update.optString("historyId")))try{rows.set(i,GmailApi.withLabels(t,update));}catch(Exception ignored){}}
         renderRows();
     }
-    void showThread(JSONObject t,List<String> decoded,MailDocument document){
-        base();LinearLayout bar=row();addIcon(bar,R.drawable.ic_back,"Back to inbox",this::back);weighted(bar,text("Mail",20,FG,true));
-        threadTools=row();addIcon(threadTools,R.drawable.ic_reply,"Reply",()->compose(t));addIcon(threadTools,R.drawable.ic_archive,"Archive",()->mutate(t,"","INBOX",false,false));
-        addIcon(threadTools,label.equals("TRASH")?R.drawable.ic_restore:R.drawable.ic_trash,label.equals("TRASH")?"Restore":"Trash",()->mutate(t,"","",true,label.equals("TRASH")));bar.addView(threadTools);
-        threadMore=icon(R.drawable.ic_more,"Conversation actions",()->threadActions(t));bar.addView(threadMore,new LinearLayout.LayoutParams(dp(48),dp(48)));root.addView(bar);line(root);
-        if(document!=null){try{showFormatted(t,decoded,document);}catch(Exception ignored){disposeMailWeb();showPlain(t,decoded);}}else showPlain(t,decoded);
-        status=text("",12,MUTED,false);pad(status,16,0);root.addView(status);animateIn(threadBody,8);
+    void bindReaderActions(JSONObject t){
+        threadTools.removeAllViews();addIcon(threadTools,R.drawable.ic_reply,"Reply",()->compose(t));addIcon(threadTools,R.drawable.ic_archive,"Archive",()->mutate(t,"","INBOX",false,false));
+        addIcon(threadTools,label.equals("TRASH")?R.drawable.ic_restore:R.drawable.ic_trash,label.equals("TRASH")?"Restore":"Trash",()->mutate(t,"","",true,label.equals("TRASH")));
+        threadMore.setOnClickListener(v->threadActions(t));enableReaderActions(false);
     }
-    void showFormatted(JSONObject t,List<String> decoded,MailDocument doc){
-        final GmailApi client=api;final int gen=epoch;WebView web=new WebView(this);mailWeb=web;activeDocument=doc;WebSettings settings=web.getSettings();
+    void showThread(JSONObject t,List<String> decoded,MailDocument document,boolean advancing){
+        final int gen=epoch;loading=true;
+        boolean reuse=advancing&&readerFrame!=null&&threadBody!=null;
+        if(reuse){
+            disposeRetired();retiredBody=threadBody;retiredWeb=mailWeb;retiredDocument=activeDocument;
+            // Stop further network image requests in the archived view, but don't destroy it yet.
+            if(retiredDocument!=null)retiredDocument.closed=true;
+            threadBody=null;mailWeb=null;activeDocument=null;
+        }else{
+            base();LinearLayout bar=row();addIcon(bar,R.drawable.ic_back,"Back to inbox",this::back);weighted(bar,text("Mail",20,FG,true));
+            threadTools=row();bar.addView(threadTools);threadMore=icon(R.drawable.ic_more,"Conversation actions",()->{});bar.addView(threadMore,new LinearLayout.LayoutParams(dp(48),dp(48)));root.addView(bar);line(root);
+            readerFrame=new FrameLayout(this);readerFrame.setBackgroundColor(BG);root.addView(readerFrame,new LinearLayout.LayoutParams(-1,0,1));
+            readerStatus=text("",12,MUTED,false);readerStatus.setBackgroundColor(BG);pad(readerStatus,10,6);readerFrame.addView(readerStatus,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));
+            status=readerStatus;readerProgress=thinProgress();readerFrame.addView(readerProgress,new FrameLayout.LayoutParams(-1,dp(3),Gravity.TOP));
+        }
+        bindReaderActions(t);renderPending=true;banner(reuse?"Loading next conversation…":"Loading conversation…");readerProgress.setVisibility(View.VISIBLE);
+        if(document!=null){try{showFormatted(t,decoded,document,gen);}catch(Exception ignored){fallbackReader(t,decoded,gen);}}else fallbackReader(t,decoded,gen);
+    }
+    void attachReaderBody(View body){
+        threadBody=body;body.setVisibility(View.INVISIBLE);body.setAlpha(1f);readerFrame.addView(body,new FrameLayout.LayoutParams(-1,-1));
+        readerStatus.bringToFront();readerProgress.bringToFront();
+    }
+    void revealReader(View incoming,int gen){
+        if(destroyed||gen!=epoch||threadBody!=incoming||!renderPending)return;
+        renderPending=false;banner("");readerProgress.setVisibility(View.GONE);
+        // The outgoing view remains fully opaque underneath the incoming one.
+        // A single compositor-only fade begins only when the new WebView can draw.
+        boolean fade=retiredBody!=null&&ValueAnimator.areAnimatorsEnabled();
+        incoming.setAlpha(fade?0f:1f);incoming.setVisibility(View.VISIBLE);
+        Runnable finished=()->{if(destroyed||gen!=epoch||threadBody!=incoming)return;disposeRetired();incoming.setAlpha(1f);if(incoming instanceof WebView)((WebView)incoming).getSettings().setOffscreenPreRaster(false);loading=false;enableReaderActions(true);};
+        if(fade)incoming.animate().alpha(1f).setDuration(180).setInterpolator(new android.view.animation.DecelerateInterpolator()).withEndAction(finished).start();else finished.run();
+    }
+    void fallbackReader(JSONObject t,List<String> decoded,int gen){
+        if(destroyed||gen!=epoch)return;
+        View old=threadBody;WebView web=mailWeb;MailDocument doc=activeDocument;threadBody=null;mailWeb=null;activeDocument=null;removeBody(old,web,doc);
+        renderPending=true;View body=plainReader(t,decoded);attachReaderBody(body);revealReader(body,gen);
+    }
+    void showFormatted(JSONObject t,List<String> decoded,MailDocument doc,int gen){
+        final GmailApi client=api;WebView web=new WebView(this);mailWeb=web;activeDocument=doc;WebSettings settings=web.getSettings();
         settings.setJavaScriptEnabled(false);settings.setJavaScriptCanOpenWindowsAutomatically(false);settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);
         settings.setAllowFileAccessFromFileURLs(false);settings.setAllowUniversalAccessFromFileURLs(false);settings.setDomStorageEnabled(false);settings.setDatabaseEnabled(false);settings.setSaveFormData(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);settings.setSupportMultipleWindows(false);settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
-        settings.setUseWideViewPort(true);settings.setLoadWithOverviewMode(false);settings.setBuiltInZoomControls(true);settings.setDisplayZoomControls(false);
+        settings.setUseWideViewPort(true);settings.setLoadWithOverviewMode(false);settings.setBuiltInZoomControls(true);settings.setDisplayZoomControls(false);settings.setOffscreenPreRaster(true);
         CookieManager.getInstance().setAcceptCookie(false);CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
         web.setBackgroundColor(BG);web.setWebViewClient(new WebViewClient(){
+            boolean requested;
+            void visualReady(WebView view){
+                if(requested||destroyed||gen!=epoch||view!=mailWeb||!renderPending)return;requested=true;
+                view.postVisualStateCallback(gen,new WebView.VisualStateCallback(){@Override public void onComplete(long id){revealReader(view,gen);}});
+            }
+            @Override public void onPageCommitVisible(WebView view,String url){visualReady(view);}
+            @Override public void onPageFinished(WebView view,String url){visualReady(view);}
             @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest request){
                 if(doc.closed||!"GET".equals(request.getMethod()))return MailDocument.blocked();
                 return doc.resource(request.getUrl().toString(),client);
@@ -266,19 +310,23 @@ public final class MainActivity extends Activity {
                 String external=HtmlMail.external(url);if(!external.isEmpty())try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(external)));}catch(Exception e){toast("No app can open this link");}return true;
             }
             @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
-                if(view==mailWeb&&!destroyed&&epoch==gen){showThread(t,decoded,null);return true;}
+                if(view==retiredWeb){disposeRetired();return true;}
+                if(view==mailWeb&&!destroyed&&epoch==gen){fallbackReader(t,decoded,gen);return true;}
                 if(view.getParent() instanceof android.view.ViewGroup)((android.view.ViewGroup)view.getParent()).removeView(view);view.destroy();return true;
             }
         });
-        root.addView(web,new LinearLayout.LayoutParams(-1,0,1));threadBody=web;
-        web.loadDataWithBaseURL(HtmlMail.ORIGIN,doc.html,"text/html","UTF-8",null);
+        attachReaderBody(web);web.loadDataWithBaseURL(HtmlMail.ORIGIN,doc.html,"text/html","UTF-8",null);
+        // Normally visual readiness arrives immediately after layout, without waiting for images.
+        // On an older WebView that fails to callback, reveal existing content or use plain text.
+        handler.postDelayed(()->{if(destroyed||gen!=epoch||web!=mailWeb||!renderPending)return;if(web.getContentHeight()>0)revealReader(web,gen);else fallbackReader(t,decoded,gen);},3500);
     }
-    void showPlain(JSONObject t,List<String> decoded){
-        ScrollView s=new ScrollView(this);LinearLayout content=col();pad(content,16,12);s.addView(content);root.addView(s,new LinearLayout.LayoutParams(-1,0,1));threadBody=s;
+    View plainReader(JSONObject t,List<String> decoded){
+        ScrollView s=new ScrollView(this);s.setBackgroundColor(BG);LinearLayout content=col();pad(content,16,12);s.addView(content);
         JSONObject last=GmailApi.last(t);String subject=GmailApi.head(last,"Subject");content.addView(text(subject.isEmpty()?"(No subject)":subject,23,FG,true));JSONArray messages=GmailApi.messages(t);
         for(int i=0;i<messages.length();i++){JSONObject m=messages.optJSONObject(i);if(m==null)continue;LinearLayout section=col();pad(section,0,14);
             section.addView(text(GmailApi.head(m,"From"),15,FG,true));section.addView(text(GmailApi.head(m,"Date"),12,MUTED,false));TextView bodytext=text(i<decoded.size()?decoded.get(i):"",16,FG,false);bodytext.setTextIsSelectable(true);pad(bodytext,0,12);section.addView(bodytext);
             List<JSONObject> attachments=new ArrayList<>();GmailApi.attachments(m.optJSONObject("payload"),attachments);for(JSONObject a:attachments){String name=a.optString("filename","Attachment");section.addView(button("Save "+name,()->saveAttachment(m.optString("id"),a)));}content.addView(section);line(content);}
+        return s;
     }
     void threadActions(JSONObject t){if(loading||!opened.equals(t.optString("id")))return;boolean starred=GmailApi.label(t,"STARRED");String[] a={starred?"Remove star":"Star","Mark unread","Archive",label.equals("TRASH")?"Restore":"Move to Trash"};new AlertDialog.Builder(this).setItems(a,(d,i)->{if(i==0)mutate(t,starred?"":"STARRED",starred?"STARRED":"",false,false);if(i==1)mutate(t,"UNREAD","",false,false);if(i==2)mutate(t,"","INBOX",false,false);if(i==3)mutate(t,"","",true,label.equals("TRASH"));}).show();}
     static List<String> threadIds(List<JSONObject> threads){
@@ -317,7 +365,7 @@ public final class MainActivity extends Activity {
                     if(advance&&before.contains(id)&&(!next.isEmpty()||!pageKnown||wasLoading)){
                         advancePage(c,new HashSet<>(before),id,GmailApi.last(t).optLong("internalDate",0));return;
                     }
-                    showInbox();
+                    showInbox();if(advance)animateIn(inboxList,-8);
                 }
                 if(opened.isEmpty()&&(!advance||rows.isEmpty()||wasLoading))load(false);
             });
@@ -366,5 +414,5 @@ public final class MainActivity extends Activity {
     }
     void back(){if(!opened.isEmpty()){epoch++;if(openTask!=null)openTask.cancel(true);loading=false;showInbox();animateIn(inboxList,-8);if((rows.isEmpty()||!pageKnown)&&!listLoading)load(false);}else super.onBackPressed();}
     @Override public void onBackPressed(){back();}
-    @Override protected void onDestroy(){destroyed=true;disposeMailWeb();if(listTask!=null)listTask.cancel(true);if(openTask!=null)openTask.cancel(true);listIo.shutdownNow();reader.shutdownNow();io.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){destroyed=true;handler.removeCallbacksAndMessages(null);disposeMailWeb();if(listTask!=null)listTask.cancel(true);if(openTask!=null)openTask.cancel(true);listIo.shutdownNow();reader.shutdownNow();io.shutdownNow();super.onDestroy();}
 }
