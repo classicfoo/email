@@ -124,6 +124,7 @@ final class GmailApi {
     static boolean label(JSONObject thread,String id){JSONArray a=messages(thread);for(int i=0;i<a.length();i++){JSONObject m=a.optJSONObject(i);JSONArray l=m==null?null:m.optJSONArray("labelIds");if(l!=null)for(int j=0;j<l.length();j++)if(id.equals(l.optString(j)))return true;}return false;}
     static String plain(String s){return Html.fromHtml(s,Html.FROM_HTML_MODE_LEGACY).toString().trim();}
     static String body(JSONObject msg){JSONObject p=msg.optJSONObject("payload");String plain=part(p,"text/plain");return !plain.isEmpty()?plain:plain(part(p,"text/html"));}
+    static JSONObject findPart(JSONObject p,String mime){if(p==null)return null;if(mime.equalsIgnoreCase(p.optString("mimeType"))&&p.optString("filename").isEmpty())return p;JSONArray a=p.optJSONArray("parts");if(a!=null)for(int i=0;i<a.length();i++){JSONObject found=findPart(a.optJSONObject(i),mime);if(found!=null)return found;}return null;}
     static String part(JSONObject p,String mime){if(p==null)return "";if(mime.equalsIgnoreCase(p.optString("mimeType"))&&p.optString("filename").isEmpty()){
         JSONObject b=p.optJSONObject("body");String data=b==null?"":b.optString("data");if(!data.isEmpty())try{return new String(android.util.Base64.decode(data,android.util.Base64.URL_SAFE),StandardCharsets.UTF_8);}catch(IllegalArgumentException ignored){}
     }JSONArray a=p.optJSONArray("parts");if(a!=null)for(int i=0;i<a.length();i++){String v=part(a.optJSONObject(i),mime);if(!v.isEmpty())return v;}return "";}
