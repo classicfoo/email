@@ -228,7 +228,7 @@ public final class MainActivity extends Activity {
         if(isInbox()&&row!=null)showPreview(row);else if(advancing&&threadBody!=null)showOutgoing();else showReaderLoading(row,"Loading conversation…");
         openTask=reader.submit(()->{try{
             JSONObject t=cached;
-            if(t==null&&prefetched!=null)try{t=prefetched.get();}catch(ExecutionException|CancellationException ignored){}
+            if(t==null&&prefetched!=null)try{t=prefetched.get();if(t!=null&&row!=null&&HistoryCache.newer(row.optString("historyId"),t.optString("historyId")))t=null;}catch(ExecutionException|CancellationException ignored){}
             if(Thread.currentThread().isInterrupted())return;
             if(t==null)t=c.thread(id,true);c.cacheFull(t);List<String> bodies=c.prepareBodies(t);MailDocument rendered=null;try{rendered=MailDocument.build(c,t,bodies);}catch(Exception ignored){}
             final JSONObject completed=t;final MailDocument doc=rendered;runOnUiThread(()->presentThread(c,completed,bodies,doc,gen,advancing));
@@ -248,7 +248,11 @@ public final class MainActivity extends Activity {
         String subject=GmailApi.head(last,"Subject");preview.addView(text(subject.isEmpty()?"(No subject)":subject,23,FG,true));
         TextView sender=text(GmailApi.head(last,"From"),15,MUTED,false);pad(sender,0,8);preview.addView(sender);
         TextView snippet=text(GmailApi.plain(last.optString("snippet",row.optString("snippet"))),16,FG,false);snippet.setMaxLines(8);snippet.setEllipsize(TextUtils.TruncateAt.END);preview.addView(snippet);
-        selected=row;shownId=row.optString("id");previewVisible=true;bindReaderActions(row);attachReaderBody(preview);preview.setVisibility(View.VISIBLE);
+        selected=row;shownId="";previewVisible=true;bindReaderActions(row);attachReaderBody(preview);preview.setVisibility(View.VISIBLE);
+        final String previewId=row.optString("id");final int previewGen=epoch;
+        // Require a visible preview frame before accepting another removal tap.
+        // This prevents rapid double-taps from applying to a not-yet-drawn email.
+        preview.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener(){@Override public boolean onPreDraw(){if(preview.getViewTreeObserver().isAlive())preview.getViewTreeObserver().removeOnPreDrawListener(this);if(!destroyed&&epoch==previewGen&&opened.equals(previewId)&&preview.getParent()!=null)shownId=previewId;return true;}});
         banner(fastRemovals.size()>0?"Saving "+fastRemovals.size()+" · Loading conversation…":"Loading conversation…");readerProgress.setVisibility(View.VISIBLE);
     }
     void showReaderLoading(JSONObject row,String message){
@@ -383,7 +387,7 @@ public final class MainActivity extends Activity {
     void mutate(JSONObject t,String add,String remove,boolean trash,boolean restore){
         String id=t.optString("id");
         if(api==null||!id.equals(opened))return;
-        if(isInbox()&&(trash&&!restore||remove.equals("INBOX"))&&shownId.equals(id)&&rowById(id)!=null&&!mutationBusy&&!composeOpen){fastRemove(t,trash);return;}
+        if(isInbox()&&(trash&&!restore||remove.equals("INBOX"))&&rowById(id)!=null){if(shownId.equals(id)&&!mutationBusy&&!composeOpen)fastRemove(t,trash);return;}
         if(loading||mutationBusy)return;
         loading=true;mutationBusy=true;beginMutationFeedback(add,remove,trash,restore);GmailApi c=api;int gen=epoch;
         final String actionLabel=label,actionQuery=query;
