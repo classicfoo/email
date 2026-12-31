@@ -10,6 +10,7 @@ import org.jsoup.safety.*;
 
 /** Normalize untrusted email markup without executing it. All image URLs become local handles. */
 final class HtmlMail {
+    static final String PAGE_CSS="body{margin:0;background:#fafafa;color:#202020;font:16px Arial,sans-serif;overflow-wrap:anywhere} .mail-subject{padding:16px 16px 4px;font-size:23px;font-weight:700;margin:0} .mail-header{padding:14px 16px 10px;font-size:15px} .mail-date{color:#777;font-size:12px;margin-top:4px} .mail-content{padding:0 16px 12px;max-width:100%;box-sizing:border-box;overflow-x:auto} .mail-content img{max-width:100%!important;height:auto} .mail-content table{max-width:100%} .mail-plain{white-space:pre-wrap;line-height:1.45;padding:0 16px 16px} .mail-file{display:block;margin:8px 16px;padding:12px;border:1px solid #ddd;border-radius:5px;color:#202020;text-decoration:none} .mail-divider{border:0;border-top:1px solid #e1e1e1;margin:12px 0} a{color:#1756a9}";
     static final String ORIGIN="https://mail-render.invalid/";
     private static final Safelist SAFE=Safelist.relaxed()
         .addTags("article","section","header","footer","main","font","center","s","strike","u","hr","wbr","col","colgroup","caption","thead","tbody","tfoot","pre","address","small","sup","sub","figure","figcaption","mark","ins","del")
@@ -37,6 +38,38 @@ final class HtmlMail {
     static String mapCssImages(String css,Function<String,String> image){Matcher m=CSS_URL.matcher(css);StringBuffer out=new StringBuffer();while(m.find()){
         String source=imageScheme(m.group(1)!=null?m.group(1):m.group(2)!=null?m.group(2):m.group(3));String mapped=source.isEmpty()?"":image.apply(source);
         m.appendReplacement(out,Matcher.quoteReplacement(mapped.isEmpty()?"none":"url('"+mapped+"')"));}m.appendTail(out);return out.toString();}
+    // Email templates often embed 600–700px tables and min-width declarations.
+    // Constrain them to the reading pane without changing their colours or order.
+    private static final Pattern FIXED=Pattern.compile("(?i)(?:^|;)\\s*(?:width|min-width)\\s*:\\s*(\\d+(?:\\.\\d+)?)px\\b");
+    static double fixedWidth(Element element){
+        double max=0;String attr=element.attr("width").trim();
+        if(attr.matches("(?i)\\d+(?:\\.\\d+)?(?:px)?"))try{max=Double.parseDouble(attr.replaceAll("(?i)px$",""));}catch(Exception ignored){}
+        Matcher m=FIXED.matcher(element.attr("style"));while(m.find())try{max=Math.max(max,Double.parseDouble(m.group(1)));}catch(Exception ignored){}
+        return max;
+    }
+    static void fitMarkup(Element wrapper){
+        for(Element el:wrapper.select("div,section,article,header,footer,main,center,table,td,th,col,colgroup,p,blockquote,pre,img,figure,span,a")){
+            double width=fixedWidth(el);String tag=el.normalName();String style=el.attr("style");
+            if((tag.equals("table")||tag.equals("div")||tag.equals("center")||tag.equals("section")||tag.equals("article"))&&width>=300)el.addClass("mail-fit-wide");
+            if((tag.equals("td")||tag.equals("th")||tag.equals("col")||tag.equals("colgroup"))&&width>=120)el.addClass("mail-fit-cell");
+            // Last inline declarations also override sender-supplied !important dimensions.
+            style+=";box-sizing:border-box!important;min-width:0!important;max-width:100%!important;overflow-wrap:break-word!important;overflow-wrap:anywhere!important";
+            if(tag.equals("img"))style+=";height:auto!important";
+            if(tag.equals("table"))style+=";table-layout:fixed!important";
+            if(tag.equals("td")||tag.equals("th")){el.removeAttr("nowrap");if(style.toLowerCase(Locale.ROOT).contains("nowrap"))style+=";white-space:normal!important";}
+            if(el.hasClass("mail-fit-wide"))style+=";width:100%!important;max-width:"+Math.round(width)+"px;max-width:min(100%,"+Math.round(width)+"px)!important";
+            if(el.hasClass("mail-fit-cell"))style+=";width:auto!important";
+            el.attr("style",style);
+        }
+        wrapper.attr("style",wrapper.attr("style")+";width:100%!important;max-width:100%!important;min-width:0!important;box-sizing:border-box!important;overflow-wrap:anywhere!important");
+    }
+    static String fitCss(String scope){
+        return "@media(max-width:680px){#"+scope+"{margin-left:0!important;margin-right:0!important; padding-left:12px!important;padding-right:12px!important}"
+            +"#"+scope+" table{table-layout:fixed!important;max-width:100%!important;min-width:0!important}"
+            +"#"+scope+" td,#"+scope+" th{white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important}"
+            +"#"+scope+" pre{white-space:pre-wrap!important;overflow-wrap:anywhere!important}"
+            +"#"+scope+" img{max-width:100%!important;height:auto!important}}";
+    }
     static String render(String raw,String scope,Function<String,String> image){
         Document doc=Jsoup.parse(raw);doc.outputSettings().prettyPrint(false);
         StringBuilder styles=new StringBuilder();
@@ -54,9 +87,9 @@ final class HtmlMail {
         String bodyStyle=doc.body().attr("style");String bg=doc.body().attr("bgcolor");String background=doc.body().attr("background");if(background.startsWith(ORIGIN+"image/"))bodyStyle+=";background-image:url('"+background+"')";if(!bg.isEmpty()&&bg.matches("#[a-fA-F0-9]{3,8}|[a-zA-Z]{1,24}"))bodyStyle+=";background-color:"+bg;
         Document safe=new Cleaner(SAFE).clean(doc);safe.outputSettings().prettyPrint(false);
         Element wrapper=new Element("div").attr("id",scope).attr("class","mail-content");if(!bodyStyle.isEmpty())wrapper.attr("style",bodyStyle);
-        wrapper.html(safe.body().html());
+        wrapper.html(safe.body().html());fitMarkup(wrapper);
         // Style rules remain scoped to this message, including responsive @media rules.
-        return (styles.length()==0?"":"<style>"+styles.toString().replace("</","<\\/")+"</style>")+wrapper.outerHtml();
+        return "<style>"+styles.toString().replace("</","<\\/")+fitCss(scope)+"</style>"+wrapper.outerHtml();
     }
     static String scopeCss(String raw,String scope){
         String css=raw.replaceAll("(?s)/\\*.*?\\*/","");StringBuilder out=new StringBuilder();int at=0;

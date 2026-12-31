@@ -73,8 +73,13 @@ jobs:
           java -cp "$RUNNER_TEMP/mail-tests" com.classicfoo.email.ConversationOrderTest
           curl -fsSL --retry 3 https://maven-central.storage-download.googleapis.com/maven2/org/jsoup/jsoup/1.24.1/jsoup-1.24.1.jar -o "$RUNNER_TEMP/jsoup.jar"
           echo "fabbb4aaf7fb5340aed0613826ecd110427999d765d8e0367cedde2950d7097c  $RUNNER_TEMP/jsoup.jar" | sha256sum -c -
-          javac -cp "$RUNNER_TEMP/jsoup.jar" -d "$RUNNER_TEMP/mail-tests" app/src/main/java/com/classicfoo/email/HtmlMail.java tests/HtmlMailTest.java
+          javac -cp "$RUNNER_TEMP/jsoup.jar" -d "$RUNNER_TEMP/mail-tests" app/src/main/java/com/classicfoo/email/HtmlMail.java tests/HtmlMailTest.java tests/MobileMailFixture.java
           java -cp "$RUNNER_TEMP/mail-tests:$RUNNER_TEMP/jsoup.jar" com.classicfoo.email.HtmlMailTest
+          java -cp "$RUNNER_TEMP/mail-tests:$RUNNER_TEMP/jsoup.jar" com.classicfoo.email.MobileMailFixture > "$RUNNER_TEMP/mobile-mail.html"
+          browser=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
+          "$browser" --headless --no-sandbox --disable-dev-shm-usage --disable-gpu --virtual-time-budget=5000 --dump-dom "file://$RUNNER_TEMP/mobile-mail.html" > "$RUNNER_TEMP/mobile-mail-result.html" 2>/dev/null
+          grep -o '<pre id="result">[^<]*' "$RUNNER_TEMP/mobile-mail-result.html"
+          grep -q 'data-result="pass"' "$RUNNER_TEMP/mobile-mail-result.html"
 
       - name: Build debug APK
         run: ./gradlew --no-daemon -Dorg.gradle.jvmargs='-Xmx1024m -XX:MaxMetaspaceSize=384m' :app:assembleDebug
