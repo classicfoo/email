@@ -91,8 +91,10 @@ final class HtmlMail {
         StringBuilder css=new StringBuilder("#").append(scope).append("{zoom:1!important;}");
         // CSS zoom affects layout as well as paint. Use conservative 8px viewport
         // buckets for old Android WebViews without modern typed CSS arithmetic.
+        // Leave a small design-space allowance for nested table borders and cell
+        // padding, which CSS auto-layout can add beyond a declared width.
         for(int bound=design+16;bound>=192;bound-=8){
-            double factor=Math.min(1.0,Math.max(0.1,(bound-16-7.0)/design));
+            double factor=Math.min(1.0,Math.max(0.1,(bound-16-7.0)/(design+32.0)));
             css.append("@media(max-width:").append(bound).append("px){#").append(scope).append("{zoom:").append(String.format(Locale.ROOT,"%.5f",factor)).append("!important;}}");
         }
         return css.toString();
