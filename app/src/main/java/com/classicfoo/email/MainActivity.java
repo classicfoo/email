@@ -7,6 +7,9 @@ import android.content.*;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.*;
 import android.text.TextUtils;
@@ -44,7 +47,24 @@ public final class MainActivity extends Activity {
     void pad(View v,int x,int y){v.setPadding(dp(x),dp(y),dp(x),dp(y));}
     void line(LinearLayout p){View v=new View(this);v.setBackgroundColor(LINE);p.addView(v,new LinearLayout.LayoutParams(-1,dp(1)));}
     Button button(String label,Runnable run){Button b=new Button(this);b.setAllCaps(false);b.setText(label);b.setTextColor(FG);b.setOnClickListener(v->run.run());return b;}
-    ImageButton icon(int res,String desc,Runnable run){ImageButton b=new ImageButton(this);b.setImageResource(res);b.setImageTintList(ColorStateList.valueOf(FG));b.setBackgroundColor(Color.TRANSPARENT);b.setContentDescription(desc);b.setTooltipText(desc);b.setOnClickListener(v->run.run());return b;}
+    GradientDrawable iconCircle(int color){GradientDrawable d=new GradientDrawable();d.setShape(GradientDrawable.OVAL);d.setColor(color);return d;}
+    ImageButton icon(int res,String desc,Runnable run){
+        ImageButton b=new ImageButton(this);b.setImageResource(res);b.setScaleType(ImageView.ScaleType.CENTER);
+        b.setImageTintList(new ColorStateList(new int[][]{new int[]{android.R.attr.state_activated},new int[]{-android.R.attr.state_enabled},new int[]{}},new int[]{FG,0xff999999,FG}));
+        StateListDrawable resting=new StateListDrawable();resting.addState(new int[]{android.R.attr.state_activated},iconCircle(0xffdedede));resting.addState(new int[]{android.R.attr.state_focused},iconCircle(0xffeeeeee));resting.addState(new int[]{},iconCircle(Color.TRANSPARENT));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33000000),resting,iconCircle(Color.WHITE)));
+        b.setContentDescription(desc);b.setTooltipText(desc);b.setOnClickListener(v->run.run());
+        b.setOnTouchListener((v,event)->{
+            if(!ValueAnimator.areAnimatorsEnabled())return false;
+            if(event.getActionMasked()==MotionEvent.ACTION_DOWN&&v.isEnabled()){
+                // A direct press response is visible even if the network call takes seconds.
+                v.animate().cancel();v.setScaleX(0.91f);v.setScaleY(0.91f);
+            }else if(event.getActionMasked()==MotionEvent.ACTION_UP||event.getActionMasked()==MotionEvent.ACTION_CANCEL){
+                v.animate().cancel();v.animate().scaleX(1f).scaleY(1f).setDuration(110).start();
+            }
+            return false;
+        });return b;
+    }
     void addIcon(LinearLayout p,int res,String desc,Runnable r){p.addView(icon(res,desc,r),new LinearLayout.LayoutParams(dp(48),dp(48)));}
     void weighted(LinearLayout p,View v){p.addView(v,new LinearLayout.LayoutParams(0,-2,1));}
     void base(){disposeMailWeb();readerFrame=null;readerStatus=null;threadTools=null;threadMore=null;inboxProgress=null;readerProgress=null;root=col();root.setBackgroundColor(BG);if(Build.VERSION.SDK_INT>=35){root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets s=i.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());v.setPadding(s.left,s.top,s.right,s.bottom);return i;});}setContentView(root);root.requestApplyInsets();}
@@ -221,6 +241,19 @@ public final class MainActivity extends Activity {
         if(threadMore!=null)threadMore.setEnabled(enabled);
         if(threadTools!=null)for(int i=0;i<threadTools.getChildCount();i++)threadTools.getChildAt(i).setEnabled(enabled);
     }
+    void beginMutationFeedback(String add,String remove,boolean trash,boolean restore){
+        View pressed=threadMore;
+        if(threadTools!=null){int index=trash?2:remove.equals("INBOX")?1:-1;if(index>=0&&index<threadTools.getChildCount())pressed=threadTools.getChildAt(index);}
+        if(pressed!=null)pressed.setActivated(true);
+        enableReaderActions(false);
+        banner(trash?(restore?"Restoring…":"Moving to Trash…"):remove.equals("INBOX")?"Archiving…":add.equals("STARRED")?"Starring…":remove.equals("STARRED")?"Removing star…":add.equals("UNREAD")?"Marking unread…":"Updating Gmail…");
+        if(readerProgress!=null)readerProgress.setVisibility(View.VISIBLE);
+    }
+    void endMutationFeedback(){
+        if(threadMore!=null)threadMore.setActivated(false);
+        if(threadTools!=null)for(int i=0;i<threadTools.getChildCount();i++)threadTools.getChildAt(i).setActivated(false);
+        if(readerProgress!=null)readerProgress.setVisibility(View.GONE);enableReaderActions(true);
+    }
     void showOutgoing(){
         // Do not begin the animation while the next conversation is still loading.
         // Keep the entire old reader stationary and opaque, and show progress over it.
@@ -245,7 +278,7 @@ public final class MainActivity extends Activity {
     void bindReaderActions(JSONObject t){
         threadTools.removeAllViews();addIcon(threadTools,R.drawable.ic_reply,"Reply",()->compose(t));addIcon(threadTools,R.drawable.ic_archive,"Archive",()->mutate(t,"","INBOX",false,false));
         addIcon(threadTools,label.equals("TRASH")?R.drawable.ic_restore:R.drawable.ic_trash,label.equals("TRASH")?"Restore":"Trash",()->mutate(t,"","",true,label.equals("TRASH")));
-        threadMore.setOnClickListener(v->threadActions(t));enableReaderActions(false);
+        threadMore.setActivated(false);threadMore.setOnClickListener(v->threadActions(t));enableReaderActions(false);
     }
     void showThread(JSONObject t,List<String> decoded,MailDocument document,boolean advancing){
         final int gen=epoch;loading=true;
@@ -259,7 +292,7 @@ public final class MainActivity extends Activity {
             base();LinearLayout bar=row();addIcon(bar,R.drawable.ic_back,"Back to inbox",this::back);weighted(bar,text("Mail",20,FG,true));
             threadTools=row();bar.addView(threadTools);threadMore=icon(R.drawable.ic_more,"Conversation actions",()->{});bar.addView(threadMore,new LinearLayout.LayoutParams(dp(48),dp(48)));root.addView(bar);line(root);
             readerFrame=new FrameLayout(this);readerFrame.setBackgroundColor(BG);root.addView(readerFrame,new LinearLayout.LayoutParams(-1,0,1));
-            readerStatus=text("",12,MUTED,false);readerStatus.setBackgroundColor(BG);pad(readerStatus,10,6);readerFrame.addView(readerStatus,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));
+            readerStatus=text("",12,MUTED,false);readerStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);readerStatus.setBackgroundColor(BG);pad(readerStatus,10,6);readerFrame.addView(readerStatus,new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM));
             status=readerStatus;readerProgress=thinProgress();readerFrame.addView(readerProgress,new FrameLayout.LayoutParams(-1,dp(3),Gravity.TOP));
         }
         bindReaderActions(t);renderPending=true;banner(reuse?"Loading next conversation…":"Loading conversation…");readerProgress.setVisibility(View.VISIBLE);
@@ -335,7 +368,7 @@ public final class MainActivity extends Activity {
     void mutate(JSONObject t,String add,String remove,boolean trash,boolean restore){
         String id=t.optString("id");
         if(api==null||loading||!id.equals(opened))return;
-        loading=true;banner("Updating Gmail…");GmailApi c=api;int gen=epoch;
+        loading=true;beginMutationFeedback(add,remove,trash,restore);GmailApi c=api;int gen=epoch;
         final String actionLabel=label,actionQuery=query;
         final boolean advance=(trash&&!restore)||remove.equals("INBOX");
         io.execute(()->{try{JSONObject update=null;if(trash)c.trash(id,restore);else update=c.modify(id,add,remove);final JSONObject labels=update;
@@ -369,7 +402,7 @@ public final class MainActivity extends Activity {
                 }
                 if(opened.isEmpty()&&(!advance||rows.isEmpty()||wasLoading))load(false);
             });
-        }catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){loading=false;banner(problem(e));}});}});
+        }catch(Exception e){runOnUiThread(()->{if(!destroyed&&gen==epoch&&api==c){loading=false;endMutationFeedback();banner(problem(e));}});}});
     }
     void advancePage(GmailApi c,Set<String> seen,String processed,long anchorMillis){
         // At a page boundary, keep the reader visible and retrieve the following page only.
