@@ -41,7 +41,7 @@ public final class MainActivity extends Activity {
     LinearLayout root,head,threadTools; TextView status,inboxStatus,emptyTitle,emptyDetail; LinearLayout emptyState; ImageView emptyIcon; SwipeRefreshLayout inboxRefresh; ListView inboxList; RowsAdapter adapter; EditText search;
     View threadBody,retiredBody; WebView mailWeb,retiredWeb; MailDocument activeDocument,retiredDocument; FrameLayout readerFrame; TextView readerStatus; ImageButton threadMore; ProgressBar readerProgress; boolean renderPending;
     volatile GmailApi api; InboxSnapshot snapshot; String email="",label="INBOX",query="",next="",opened="",resumeThread="";
-    String listError=""; boolean loading,listLoading,pageKnown,authenticating,composeOpen; volatile boolean destroyed; int epoch,listEpoch,scrollIndex,scrollOffset;
+    String listError=""; boolean loading,listLoading,pageKnown,authenticating,composeOpen,startingSession; volatile boolean destroyed; int epoch,listEpoch,scrollIndex,scrollOffset;
     Dialog composeDialog; JSONObject selected; String saveMsg; JSONObject savePart;
     int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
     TextView text(String v,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(v);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(Typeface.DEFAULT,Typeface.BOLD);return t;}
@@ -87,7 +87,19 @@ public final class MainActivity extends Activity {
     void banner(String value){if(status!=null){status.setText(value);if(status==readerStatus)status.setVisibility(value.isEmpty()?View.GONE:View.VISIBLE);}}
     void toast(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     String saved(){return getPreferences(MODE_PRIVATE).getString("account","");}
-    @Override public void onCreate(Bundle b){super.onCreate(b);snapshot=new InboxSnapshot(this);connectScreen("");if(!saved().isEmpty())authorize();}
+    @Override public void onCreate(Bundle b){
+        super.onCreate(b);snapshot=new InboxSnapshot(this);
+        if(saved().isEmpty()){connectScreen("");return;}
+        // Existing account: render the inbox chrome, not the account setup form.
+        // Do not read or display cached mail until Gmail verifies account identity.
+        startingSession=true;listLoading=true;showInbox();authorize();
+    }
+    void authFailure(String error){
+        authenticating=false;
+        if(destroyed)return;
+        if(startingSession){startingSession=false;listLoading=false;connectScreen(error);}
+        else banner(error);
+    }
     void connectScreen(String error){
         base();LinearLayout c=col();c.setGravity(Gravity.CENTER);pad(c,28,24);root.addView(c,new LinearLayout.LayoutParams(-1,-1));
         TextView title=text("Mail",34,FG,true);c.addView(title);
@@ -98,36 +110,36 @@ public final class MainActivity extends Activity {
         c.addView(button("Setup information",()->new AlertDialog.Builder(this).setTitle("Google authorization").setMessage("Mail requires an Android OAuth client registered for com.classicfoo.email, the installed signing certificate and the Gmail API enabled. Only use your own Google account. No password is stored.").setPositiveButton("OK",null).show()));
     }
     void authorize(){
-        if(authenticating||destroyed)return;authenticating=true;banner("Connecting to Google…");
+        if(authenticating||destroyed)return;authenticating=true;if(!startingSession)banner("Connecting to Google…");
         AuthorizationRequest.Builder b=AuthorizationRequest.builder().setRequestedScopes(Collections.singletonList(new Scope(SCOPE)));
         String account=saved();if(!account.isEmpty())b.setAccount(new Account(account,"com.google"));
         Identity.getAuthorizationClient(this).authorize(b.build()).addOnSuccessListener(this,r->{
-            if(r.hasResolution()){try{startIntentSenderForResult(r.getPendingIntent().getIntentSender(),AUTH,null,0,0,0);}catch(Exception e){authenticating=false;banner("Couldn't open Google authorization.");}}
+            if(r.hasResolution()){try{startIntentSenderForResult(r.getPendingIntent().getIntentSender(),AUTH,null,0,0,0);}catch(Exception e){authFailure("Couldn't open Google authorization.");}}
             else authorized(r);
-        }).addOnFailureListener(this,e->{authenticating=false;banner("Google authorization unavailable. Check the account and app registration.");});
+        }).addOnFailureListener(this,e->authFailure("Google authorization unavailable. Check the account and app registration."));
     }
     void authorized(AuthorizationResult result){
         authenticating=false;String token=result.getAccessToken();
-        if(token==null||token.isEmpty()||!result.getGrantedScopes().contains(SCOPE)){banner("Gmail permission was not granted.");return;}
+        if(token==null||token.isEmpty()||!result.getGrantedScopes().contains(SCOPE)){authFailure("Gmail permission was not granted.");return;}
         final GmailApi client=new GmailApi(token);final String expected=saved();
         if(!expected.isEmpty())client.session.setRenew(new GoogleTokenRenewal(this,expected,SCOPE));
-        authenticating=true;banner("Checking Gmail account…");
+        authenticating=true;if(!startingSession)banner("Checking Gmail account…");
         io.execute(()->{try{
             String addr=client.profile();
             if(!expected.isEmpty()&&!expected.equalsIgnoreCase(addr))throw new IOException("Account changed");
             client.session.setRenew(new GoogleTokenRenewal(this,addr,SCOPE));
             List<JSONObject> cached=snapshot.load(addr);client.seedMetadata(cached);
-            runOnUiThread(()->{if(destroyed)return;authenticating=false;fastRemovals.reset();reconcileRemovals=false;api=client;email=addr;getPreferences(MODE_PRIVATE).edit().putString("account",addr).apply();
+            runOnUiThread(()->{if(destroyed)return;boolean reuseInbox=startingSession&&inboxRefresh!=null;authenticating=false;startingSession=false;fastRemovals.reset();reconcileRemovals=false;api=client;email=addr;getPreferences(MODE_PRIVATE).edit().putString("account",addr).apply();
                 rows.clear();next="";pageKnown=false;listError="";scrollIndex=scrollOffset=0;opened="";selected=null;
-                label="INBOX";query="";rows.addAll(cached);showInbox();load(false);
+                label="INBOX";query="";rows.addAll(cached);if(reuseInbox){enableInboxControls(true);renderRows();}else showInbox();load(false);
                 String resume=resumeThread;resumeThread="";if(!resume.isEmpty())open(resume);
             });
-        }catch(Exception e){runOnUiThread(()->{if(!destroyed){authenticating=false;banner(problem(e));}});}});
+        }catch(Exception e){runOnUiThread(()->authFailure(problem(e)));}});
 
     }
     String problem(Exception e){if(e instanceof GmailApi.ApiError){int c=((GmailApi.ApiError)e).code;if(c==401)return "Google needs you to reconnect Gmail.";if(c==403)return "Gmail access denied. Check Google permission and API setup.";if(c==429)return "Too many requests. Try again shortly.";return "Gmail request failed ("+c+"). Try again.";}return "Couldn't reach Gmail. Check your connection and try again.";}
     @Override protected void onActivityResult(int req,int result,Intent data){super.onActivityResult(req,result,data);
-        if(req==AUTH){authenticating=false;if(result!=RESULT_OK||data==null){banner("Sign-in cancelled.");return;}try{authorized(Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data));}catch(Exception e){banner("Google could not authorize Gmail.");}}
+        if(req==AUTH){authenticating=false;if(result!=RESULT_OK||data==null){authFailure("Sign-in cancelled.");return;}try{authorized(Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data));}catch(Exception e){authFailure("Google could not authorize Gmail.");}}
         if(req==SAVE&&result==RESULT_OK&&data!=null&&data.getData()!=null&&savePart!=null){Uri out=data.getData();JSONObject part=savePart;String msg=saveMsg;GmailApi c=api;savePart=null;saveMsg=null;if(c==null)return;io.execute(()->{try{byte[] bytes=c.attachment(msg,part);try(OutputStream os=getContentResolver().openOutputStream(out,"w")){if(os==null)throw new IOException();os.write(bytes);}runOnUiThread(()->toast("Attachment saved"));}catch(Exception e){runOnUiThread(()->toast("Couldn't save attachment."));}});}
     }
     String folder(){switch(label){case "INBOX":return "Inbox";case "SENT":return "Sent";case "STARRED":return "Starred";case "TRASH":return "Trash";default:return "All mail";}}
@@ -156,15 +168,22 @@ public final class MainActivity extends Activity {
         inboxRefresh.setOnRefreshListener(this::refreshInbox);
         root.addView(inboxRefresh,new LinearLayout.LayoutParams(-1,0,1));adapter=new RowsAdapter();inboxList.setAdapter(adapter);
         inboxList.setOnItemClickListener((parent,view,position,id)->{if(position>=rows.size()){load(true);return;}rememberPosition();open(rows.get(position).optString("id"));});
+        if(startingSession)enableInboxControls(false);
         root.setFocusableInTouchMode(true);root.requestFocus();
         renderRows();ListView current=inboxList;current.post(()->{if(current==inboxList&&opened.isEmpty()&&!rows.isEmpty())current.setSelectionFromTop(Math.min(scrollIndex,rows.size()-1),scrollOffset);});
     }
-    void refreshInbox(){if(!opened.isEmpty()||listLoading)return;rememberPosition();load(false);}
+    void enableInboxControls(boolean enabled){
+        // Keep the same inbox views through successful authorization; no replacement-screen flash.
+        for(int i=0;i<head.getChildCount();i++)head.getChildAt(i).setEnabled(enabled);
+        if(search.getParent() instanceof ViewGroup){ViewGroup sr=(ViewGroup)search.getParent();for(int i=0;i<sr.getChildCount();i++)sr.getChildAt(i).setEnabled(enabled);}
+        inboxRefresh.setEnabled(enabled);inboxList.setEnabled(enabled);
+    }
+    void refreshInbox(){if(startingSession||api==null||!opened.isEmpty()||listLoading)return;rememberPosition();load(false);}
     void resetList(){
         listEpoch++;if(listTask!=null)listTask.cancel(true);listLoading=false;pageKnown=false;listError="";rows.clear();next="";scrollIndex=scrollOffset=0;
     }
     void rememberPosition(){if(inboxList!=null){scrollIndex=inboxList.getFirstVisiblePosition();View first=inboxList.getChildAt(0);scrollOffset=first==null?0:first.getTop();}}
-    void doSearch(){query=search.getText().toString().trim();label="";((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);resetList();showInbox();load(false);}
+    void doSearch(){if(startingSession||api==null)return;query=search.getText().toString().trim();label="";((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);resetList();showInbox();load(false);}
     GradientDrawable rounded(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
     void hideKeyboard(View v){if(v!=null)((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(v.getWindowToken(),0);}
     View menuRow(int res,String title,boolean active,Runnable action){
@@ -176,6 +195,7 @@ public final class MainActivity extends Activity {
     }
     void menuSection(LinearLayout content,String name){TextView heading=text(name,11,MUTED,true);heading.setPadding(dp(14),dp(14),dp(8),dp(5));content.addView(heading);}
     void folders(){
+        if(startingSession||api==null)return;
         hideKeyboard(search);if(search!=null)search.clearFocus();
         Dialog drawer=new Dialog(this);drawer.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout content=col();content.setPadding(dp(12),dp(14),dp(12),dp(14));content.setBackgroundColor(BG);
