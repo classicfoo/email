@@ -2,7 +2,9 @@
 
 Native Android Gmail client for personal use. Android 10+. No ads, tracking, external mail relay, or server-side storage. All Gmail requests use the official Gmail API directly from the phone. The app requests only gmail.modify (not permanent-delete access). Google Play Services manages consent; access tokens are held in memory. No passwords, mail content or user tokens are included in this repository. App backup is disabled.
 
-## Version 0.1.15
+## Version 0.1.16
+
+- Returning to Mail after switching to another app refreshes the Inbox asynchronously, keeping existing rows visible. If reading, composing, or saving changes, the refresh waits until the Inbox is visible and safe to refresh. Cold start and manual refresh remain unchanged.
 
 - Existing sessions start directly on the Inbox loading shell; account setup appears only for new accounts or failed authorization. Cached content is still shown only after verification.
 
@@ -20,7 +22,7 @@ Native Android Gmail client for personal use. Android 10+. No ads, tracking, ext
 - Fixed-width newsletters and invoices scale the original layout to the reading pane; flexible emails reflow at normal text size. Automatic table-column sizing preserves product prices. Browser regression checks booking, retail invoice and flexible fixtures at 320, 360 and 412 CSS-pixel widths.
 - Compose and reply with To/Cc/Bcc, UTF-8 MIME, explicit Send.
 - Formatted HTML mail with responsive tables, styled text and links, automatic embedded and HTTPS remote images (size limits and raster formats; HTTP upgraded to HTTPS), and plain-text fallback. HTML is sanitized and rendered in a script-free, isolated WebView; external images use a separate HTTPS loader without Gmail credentials, and links open only on user taps. Remote image loading can notify senders that an email was opened. Attachment save via Android system document picker.
-- Inbox returns immediately without a Gmail request and preserves scroll position. Recycled list rows and progressive page loading reduce rendering work. Bounded, account-scoped memory caches reuse thread metadata when Gmail history IDs match; recently read conversations reuse decoded content. Refresh on request, and list retrieval runs separately from conversation loading. A bounded, AES-GCM encrypted first-page inbox preview is saved in app-private, no-backup storage for up to 24 hours and shown only after verifying the Google account; full message bodies remain in memory only. No external mail storage.
+- Inbox returns immediately without a Gmail request and preserves scroll position. Recycled list rows and progressive page loading reduce rendering work. Bounded, account-scoped memory caches reuse thread metadata when Gmail history IDs match; recently read conversations reuse decoded content. Refresh on request or returning to the Inbox, and list retrieval runs separately from conversation loading. A bounded, AES-GCM encrypted first-page inbox preview is saved in app-private, no-backup storage for up to 24 hours and shown only after verifying the Google account; full message bodies remain in memory only. No external mail storage.
 - Expired access tokens automatically renew through Google Play Services after an explicit HTTP 401, with one retry of the rejected request and single-flight renewal for parallel calls. If Google requires fresh consent, retry or reconnect from the conversation. No retry of ambiguous send failures.
 - Not yet supported: push notification/background sync, full offline message cache/drafts, rich-text compose or outgoing attachments. No permanent deletion.
 - Google Play Services and the owner's Android OAuth registration are required. First release needs real-device authorization and functionality testing; don't use as the only mail client until verified.

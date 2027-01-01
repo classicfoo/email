@@ -37,6 +37,7 @@ public final class MainActivity extends Activity {
     final FastRemovalQueue<Removal> fastRemovals=new FastRemovalQueue<>(); final Set<WebView> deferredWebs=Collections.newSetFromMap(new IdentityHashMap<>()); boolean reconcileRemovals,mutationBusy,previewVisible; String shownId="";
     static final class Removal{final JSONObject row;final String previous,next;final int index;final boolean trash;Removal(JSONObject r,String p,String n,int i,boolean t){row=r;previous=p;next=n;index=i;trash=t;}}
     final List<JSONObject> rows=new ArrayList<>();
+    final ForegroundInboxRefresh foregroundRefresh=new ForegroundInboxRefresh();
     final Handler handler=new Handler(Looper.getMainLooper());
     LinearLayout root,head,threadTools; TextView status,inboxStatus,emptyTitle,emptyDetail; LinearLayout emptyState; ImageView emptyIcon; SwipeRefreshLayout inboxRefresh; ListView inboxList; RowsAdapter adapter; EditText search;
     View threadBody,retiredBody; WebView mailWeb,retiredWeb; MailDocument activeDocument,retiredDocument; FrameLayout readerFrame; TextView readerStatus; ImageButton threadMore; ProgressBar readerProgress; boolean renderPending;
@@ -93,6 +94,14 @@ public final class MainActivity extends Activity {
         // Existing account: render the inbox chrome, not the account setup form.
         // Do not read or display cached mail until Gmail verifies account identity.
         startingSession=true;listLoading=true;showInbox();authorize();
+    }
+    @Override protected void onResume(){super.onResume();foregroundRefresh.resumed();maybeRefreshReturningInbox();}
+    @Override protected void onPause(){foregroundRefresh.paused();super.onPause();}
+    @Override protected void onStop(){foregroundRefresh.stopped();super.onStop();}
+    void maybeRefreshReturningInbox(){
+        boolean visible=isInbox()&&opened.isEmpty()&&inboxRefresh!=null;
+        boolean busy=destroyed||api==null||authenticating||startingSession||listLoading||composeOpen||mutationBusy||fastRemovals.size()>0;
+        if(foregroundRefresh.ready(visible,busy))refreshInbox();
     }
     void authFailure(String error){
         authenticating=false;
@@ -170,7 +179,7 @@ public final class MainActivity extends Activity {
         inboxList.setOnItemClickListener((parent,view,position,id)->{if(position>=rows.size()){load(true);return;}rememberPosition();open(rows.get(position).optString("id"));});
         if(startingSession)enableInboxControls(false);
         root.setFocusableInTouchMode(true);root.requestFocus();
-        renderRows();ListView current=inboxList;current.post(()->{if(current==inboxList&&opened.isEmpty()&&!rows.isEmpty())current.setSelectionFromTop(Math.min(scrollIndex,rows.size()-1),scrollOffset);});
+        renderRows();ListView current=inboxList;current.post(()->{if(current==inboxList&&opened.isEmpty()){if(!rows.isEmpty())current.setSelectionFromTop(Math.min(scrollIndex,rows.size()-1),scrollOffset);maybeRefreshReturningInbox();}});
     }
     void enableInboxControls(boolean enabled){
         // Keep the same inbox views through successful authorization; no replacement-screen flash.
@@ -205,13 +214,13 @@ public final class MainActivity extends Activity {
         for(int i=0;i<ids.length;i++){final String target=ids[i];content.addView(menuRow(icons[i],names[i],label.equals(target)&&query.isEmpty(),()->{drawer.dismiss();if(label.equals(target)&&query.isEmpty())return;label=target;query="";resetList();showInbox();load(false);}));}
         menuSection(content,"ACCOUNT");content.addView(menuRow(R.drawable.ic_refresh,"Refresh",false,()->{drawer.dismiss();refreshInbox();}));
         content.addView(menuRow(R.drawable.ic_link,"Reconnect Gmail",false,()->{drawer.dismiss();reconnect();}));
-        content.addView(menuRow(R.drawable.ic_logout,"Disconnect",false,()->{drawer.dismiss();new AlertDialog.Builder(this).setMessage("Disconnect Mail and clear the local session? Your Gmail messages will remain in Google.").setPositiveButton("Disconnect",(x,y)->{epoch++;api=null;fastRemovals.reset();reconcileRemovals=false;resetList();selected=null;email="";loading=false;snapshot.clear();resumeThread="";getPreferences(MODE_PRIVATE).edit().clear().apply();connectScreen("");}).setNegativeButton("Cancel",null).show();}));
+        content.addView(menuRow(R.drawable.ic_logout,"Disconnect",false,()->{drawer.dismiss();new AlertDialog.Builder(this).setMessage("Disconnect Mail and clear the local session? Your Gmail messages will remain in Google.").setPositiveButton("Disconnect",(x,y)->{epoch++;api=null;foregroundRefresh.reset();fastRemovals.reset();reconcileRemovals=false;resetList();selected=null;email="";loading=false;snapshot.clear();resumeThread="";getPreferences(MODE_PRIVATE).edit().clear().apply();connectScreen("");}).setNegativeButton("Cancel",null).show();}));
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);scroll.addView(content);drawer.setContentView(scroll);drawer.setCanceledOnTouchOutside(true);drawer.show();
         Window w=drawer.getWindow();if(w!=null){w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(BG));w.setGravity(Gravity.START|Gravity.TOP);w.setLayout(Math.min(dp(320),Math.round(getResources().getDisplayMetrics().widthPixels*.86f)),WindowManager.LayoutParams.MATCH_PARENT);w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);w.setDimAmount(.30f);}
     }
     void reconnect(){
         if(authenticating||destroyed)return;
-        resumeThread=opened;api=null;fastRemovals.reset();reconcileRemovals=false;resetList();epoch++;if(openTask!=null)openTask.cancel(true);loading=false;connectScreen("");authorize();
+        resumeThread=opened;api=null;foregroundRefresh.reset();fastRemovals.reset();reconcileRemovals=false;resetList();epoch++;if(openTask!=null)openTask.cancel(true);loading=false;connectScreen("");authorize();
     }
     final class Cell {
         final LinearLayout view;final TextView sender,stamp,subject,snippet;
@@ -258,7 +267,7 @@ public final class MainActivity extends Activity {
         rows.clear();rows.addAll(map.values());if(isInbox())rows.removeIf(t->fastRemovals.suppressed(t.optString("id")));
     }
     void load(boolean append){
-        if(api==null){connectScreen("Reconnect Gmail to continue.");return;}if(append&&(listLoading||next.isEmpty()))return;if(!append&&isInbox())fastRemovals.clearConfirmedIfIdle();
+        if(api==null){connectScreen("Reconnect Gmail to continue.");return;}if(append&&(listLoading||next.isEmpty()))return;if(!append&&isInbox()){foregroundRefresh.inboxRequestStarted();fastRemovals.clearConfirmedIfIdle();}
         if(listTask!=null)listTask.cancel(true);listLoading=true;listError="";int gen=++listEpoch;String l=label,q=query,p=append?next:"";GmailApi c=api;boolean progressive=!append&&rows.isEmpty();
         if(opened.isEmpty())renderRows();
         listTask=listIo.submit(()->{try{
@@ -271,8 +280,9 @@ public final class MainActivity extends Activity {
                     final String account=email;final List<JSONObject> preview=new ArrayList<>(rows);
                     listIo.execute(()->{synchronized(snapshot){if(!destroyed&&api==c)snapshot.save(account,preview);}});
                 }
+                maybeRefreshReturningInbox();
             });
-        }catch(Exception e){runOnUiThread(()->{if(destroyed||gen!=listEpoch||api!=c)return;listLoading=false;listError=problem(e);if(opened.isEmpty())renderRows();});}});
+        }catch(Exception e){runOnUiThread(()->{if(destroyed||gen!=listEpoch||api!=c)return;listLoading=false;listError=problem(e);if(opened.isEmpty())renderRows();maybeRefreshReturningInbox();});}});
     }
     boolean isInbox(){return label.equals("INBOX")&&query.isEmpty();}
     void open(String id){open(id,false);}
@@ -522,7 +532,7 @@ public final class MainActivity extends Activity {
             if(reconcileRemovals&&isInbox()){reconcileRemovals=false;load(false);}
             else{boolean inbox=isInbox();List<JSONObject> preview=inbox?new ArrayList<>(rows):Collections.emptyList();String account=email;listIo.execute(()->{synchronized(snapshot){if(!destroyed&&api==c){if(inbox)snapshot.save(account,preview);else snapshot.clear();}}});}
         }
-        if(opened.isEmpty())renderRows();
+        if(opened.isEmpty()){renderRows();maybeRefreshReturningInbox();}
         else if(!mutationBusy&&!loading)banner(fastRemovals.size()>0?"Saving "+fastRemovals.size()+" change(s)…":"");
     }
     void advancePage(GmailApi c,Set<String> seen,String processed,long anchorMillis){
@@ -548,11 +558,11 @@ public final class MainActivity extends Activity {
                 incoming.removeIf(x->processed.equals(x.optString("id")));
                 mergePage(incoming,true);next=following;pageKnown=true;
                 if(gen==epoch){if(!chosen.isEmpty()&&!fastRemovals.suppressed(chosen))open(chosen,true);else{loading=false;showInbox();animateIn(inboxList,-8);}}
-                else if(opened.isEmpty())renderRows();
+                else if(opened.isEmpty()){renderRows();maybeRefreshReturningInbox();}
             });
         }catch(Exception e){runOnUiThread(()->{if(destroyed||api!=c||listGen!=listEpoch)return;listLoading=false;listError=problem(e);
             if(gen==epoch){loading=false;showInbox();}
-            else if(opened.isEmpty())renderRows();
+            else if(opened.isEmpty()){renderRows();maybeRefreshReturningInbox();}
         });}});
     }
     void saveAttachment(String id,JSONObject p){if(loading)return;saveMsg=id;savePart=p;String mime=p.optString("mimeType","application/octet-stream");Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime).putExtra(Intent.EXTRA_TITLE,p.optString("filename","attachment"));try{startActivityForResult(i,SAVE);}catch(Exception e){toast("No file picker available");}}
@@ -588,7 +598,7 @@ public final class MainActivity extends Activity {
         TextView notice=text("",13,MUTED,false);notice.setPadding(dp(18),dp(8),dp(18),dp(12));notice.setVisibility(View.GONE);notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);page.addView(notice);
         Runnable discard=()->{hideKeyboard(page);dialog.dismiss();};
         closeAction[0]=()->{if(sending[0])return;if(!initialTo.equals(recipient.getText().toString())||!initialSubject.equals(subject.getText().toString())||cc.length()>0||bcc.length()>0||message.length()>0)new AlertDialog.Builder(this).setTitle("Discard message?").setMessage("Your unsent changes will be lost.").setPositiveButton("Discard",(d,w)->discard.run()).setNegativeButton("Keep writing",null).show();else discard.run();};
-        dialog.setContentView(page);dialog.setCanceledOnTouchOutside(false);dialog.setOnDismissListener(x->{composeOpen=false;composeDialog=null;});
+        dialog.setContentView(page);dialog.setCanceledOnTouchOutside(false);dialog.setOnDismissListener(x->{composeOpen=false;composeDialog=null;handler.post(this::maybeRefreshReturningInbox);});
         send.setOnClickListener(v->{
             if(sending[0])return;String raw;
             try{raw=MailMime.message(email,recipient.getText().toString(),cc.getText().toString(),bcc.getText().toString(),subject.getText().toString(),message.getText().toString(),messageId,reference);}catch(IllegalArgumentException e){notice.setText(e.getMessage());notice.setVisibility(View.VISIBLE);return;}
